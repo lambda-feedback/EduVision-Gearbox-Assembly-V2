@@ -260,7 +260,7 @@ footer { color: var(--muted); font-size: 12px; margin-top: 18px; text-align: cen
       <div class="view">
         <canvas id="assembly3d" class="hidden" role="img" aria-label="3D view of the detected gearbox"></canvas>
         <svg id="assembly" role="img" aria-label="Side view of the detected gearbox"></svg>
-        <p class="hint hidden" id="hint3d">Drag to turn the model</p>
+        <p class="hint hidden" id="hint3d">Drag to turn the model<span class="bad hidden" id="hint-red"> · Red parts: check these</span></p>
       </div>
       <div>
         <ul class="meshes" id="meshes"></ul>
@@ -582,6 +582,7 @@ const HANDLERS = {
     }
   },
   "fuse:done": data => {
+    ui.partClass = Object.fromEntries((data.parts || []).map(p => [p.id, p.class]));
     showChips(data.counts || {}, "in 3D");
     showSwitched(data.parts || []);
     drawAssembly(data);
@@ -825,22 +826,39 @@ function showCheck(data) {
   }
   if (!REDUCED && !ui.animating) { ui.animating = true; requestAnimationFrame(rotate); }
   ui.drive = drive;
-  ui.badMeshes = (data.meshes || []).filter(m => Math.abs(m.deviation_mm || 0) > (m.tolerance_mm || 1));
-  viewer.setDrive(drive, ui.badMeshes);
+  // data.meshes holds only the gear pairs that mesh correctly; what is wrong
+  // comes from the stage conditions that were not met (problems).
+  const problems = (data.assemblies || []).flatMap(a => a.problems || []).filter(isPartProblem);
+  const used = new Set((data.meshes || []).flatMap(m => [`${m.a}/${m.a_section}`, `${m.b}/${m.b_section}`]));
+  for (const p of problems) p.blamed = blamedParts(p, used);
+  ui.badParts = [...new Set(problems.flatMap(p => p.blamed))];
+  viewer.setDrive(drive, ui.badParts);
+  $("hint-red").classList.toggle("hidden", !ui.badParts.length);
 
   const list = $("meshes");
   list.innerHTML = "";
-  for (const m of data.meshes || []) {
-    const ok = Math.abs(m.deviation_mm || 0) <= (m.tolerance_mm || 1);
+  const addRow = (ok, ids, name, note) => {
     const li = document.createElement("li");
-    li.dataset.a = m.a;
-    li.dataset.b = m.b;
-    li.addEventListener("pointerenter", () => viewer.highlight([m.a, m.b]));
-    li.addEventListener("pointerleave", () => viewer.highlight([]));
-    li.innerHTML = `<span class="${ok ? "ok" : "bad"}">${ok ? "✓" : "✗"}</span>
-      <span>${sectionName(m.a, m.a_section)} ↔ ${sectionName(m.b, m.b_section)}
-      <span class="muted">· ${(+m.center_distance_mm).toFixed(1)} mm (needs ${(+m.required_mm).toFixed(1)})</span></span>`;
+    if (ids.length) {
+      li.dataset.a = ids[0];
+      li.addEventListener("pointerenter", () => viewer.highlight(ids));
+      li.addEventListener("pointerleave", () => viewer.highlight([]));
+    }
+    li.innerHTML = `<span class="${ok ? "ok" : "bad"}">${ok ? "✓" : "✗"}</span><span></span>`;
+    li.lastChild.textContent = name;
+    const small = document.createElement("span");
+    small.className = "muted";
+    small.textContent = ` · ${note}`;
+    li.lastChild.appendChild(small);
     list.appendChild(li);
+  };
+  const pairKey = ids => [...ids].sort().join("|");
+  const wrongPairs = new Set(problems.filter(p => p.type === "mesh").map(p => pairKey(p.parts.filter(Boolean))));
+  for (const p of problems) addRow(false, p.blamed, ...problemRow(p));
+  for (const m of data.meshes || []) {
+    if (wrongPairs.has(pairKey([m.a, m.b]))) continue;      // meshes, but with the wrong wheel
+    addRow(true, [m.a, m.b], `${sectionName(m.a, m.a_section)} ↔ ${sectionName(m.b, m.b_section)}`,
+           `${(+m.center_distance_mm).toFixed(1)} mm (needs ${(+m.required_mm).toFixed(1)})`);
   }
   // No meshing gears (e.g. a stage where the parts only lie on the base): no list at all.
   const speeds = (data.drive_train || []).filter(d => d.driven && d.speed_vs_motor);
@@ -848,6 +866,59 @@ function showCheck(data) {
     const slowest = Math.min(...speeds.map(d => d.speed_vs_motor));
     if (slowest < 1) $("ratio").textContent = `The last gear turns ${(1 / slowest).toFixed(0)}× slower than the motor.`;
   }
+}
+
+// Stage conditions that point at specific parts. The output speed concerns the
+// whole gearbox; with a missing part only its meshing partner is worth marking.
+function isPartProblem(p) {
+  if (p.type === "speed" || !(p.parts || []).some(Boolean)) return false;
+  return p.parts.every(Boolean) || p.type === "mesh";
+}
+
+const roleLabel = role => {
+  const cls = String(role || "").split("#")[0];
+  return (CLASS_LABELS[cls] || cls || "part").toLowerCase();
+};
+
+// Parts to mark for a condition that was not met. A wheel that already meshes
+// correctly with another gear is not the one to blame (the stage only expected
+// a different partner), so just the wheel that touches nothing is marked.
+function blamedParts(p, used) {
+  const present = p.parts.filter(Boolean);
+  if (p.type !== "mesh" || present.length < 2) return present;
+  const sections = [p.a_section, p.b_section];
+  const free = present.filter((id, i) => !used.has(`${id}/${sections[i]}`));
+  return free.length ? free : present;
+}
+
+// [name, reason] of a row in the list.
+function problemRow(p) {
+  const missing = p.parts.findIndex(id => !id);
+  if (missing >= 0) {
+    return [`Missing ${roleLabel(p.roles[missing])}`, `it should touch ${p.parts.filter(Boolean).join(" and ")}`];
+  }
+  if (p.type === "mesh" && p.blamed.length === 1 && !/different section/i.test(p.detail)) {
+    const index = p.parts.indexOf(p.blamed[0]);
+    return [problemPartName(p, p.blamed[0], index), "this wheel does not touch the right gear"];
+  }
+  return [p.parts.map((id, i) => problemPartName(p, id, i)).join(" ↔ "), problemNote(p)];
+}
+
+function problemPartName(p, id, index) {
+  const section = p.type === "mesh" && (index === 0 ? p.a_section : p.b_section);
+  return section ? sectionName(id, section)
+    : `${id} ${roleLabel((ui.partClass || {})[id] || p.roles[index])}`;
+}
+
+// Short reason for the student, from the details written by check_assembly.
+function problemNote(p) {
+  if (p.type !== "mesh") return p.detail || "not correct";
+  if (/different section/i.test(p.detail)) return "the wrong wheels touch";
+  if (/axis distance/i.test(p.detail))
+    return `${p.deviation_mm > 0 ? "too far apart" : "too close"}: ` +
+           `${(+p.center_distance_mm).toFixed(1)} mm (needs ${(+p.required_mm).toFixed(1)})`;
+  if (/offset/i.test(p.detail)) return "the teeth are side by side, they do not touch";
+  return p.detail || "not correct";
 }
 
 // "big"/"pinion" = section of a compound gear, "main" = driving gear on the motor.
@@ -1377,7 +1448,7 @@ const viewer = (() => {
       const radius = Math.max(20, Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) / 2);
       camera = {target: center, distance: radius * 3.6, min: radius * 1.4, max: radius * 7,
                 yaw: Math.atan2(refAxis[1], refAxis[0]) + 0.95, pitch: 0.72};
-      if (ui.drive) setDrive(ui.drive, ui.badMeshes || []);
+      if (ui.drive) setDrive(ui.drive, ui.badParts || []);
 
       $("assembly3d").classList.remove("hidden");
       $("hint3d").classList.remove("hidden");
@@ -1393,7 +1464,7 @@ const viewer = (() => {
     }
   }
 
-  function setDrive(drive, badMeshes) {
+  function setDrive(drive, badParts) {
     for (const object of parts.values()) {
       const d = drive[object.id];
       if (!d || !d.driven || REDUCED) { object.rate = 0; continue; }
@@ -1402,7 +1473,7 @@ const viewer = (() => {
       // Angular speed around the reference axis, projected onto the part's Z axis.
       object.rate = 2 * Math.PI * MOTOR_TURNS_PER_S * (d.speed_vs_motor || 0) * direction * dot(refAxis, axis);
     }
-    bad = new Set((badMeshes || []).flatMap(m => [m.a, m.b]));
+    bad = new Set(badParts || []);
   }
 
   function highlight(ids) { highlighted = new Set(ids); }
@@ -1421,6 +1492,7 @@ const viewer = (() => {
     bad = new Set();
     $("assembly3d").classList.add("hidden");
     $("hint3d").classList.add("hidden");
+    $("hint-red").classList.add("hidden");
   }
 
   function bindControls(canvas) {
@@ -1506,10 +1578,16 @@ const viewer = (() => {
       if (o.angle) m = multiply(m, rotationZ(o.angle));
       if (k < 1) m = multiply(translation(0, 0, (1 - k) * 60), m);
       let glow = o.id ? [0.02 * cheer, 0.16 * cheer, 0.06 * cheer] : [0, 0, 0];
-      if (bad.has(o.id)) glow = [0.45 * pulse, 0.02, 0.02];
+      // Real gears can be red or orange too, so the wrong parts get a strong
+      // pulsing red and everything else fades to grey.
+      let paint = o.color;
+      if (bad.size && o.id) {
+        paint = bad.has(o.id) ? [0.95, 0.06, 0.06] : o.color.map(v => v * 0.25 + 0.3);
+        if (bad.has(o.id)) glow = [0.35 * (REDUCED ? 1 : pulse), 0, 0];
+      }
       if (highlighted.has(o.id)) glow = [0.18, 0.28, 0.5];
       gl.uniformMatrix4fv(program.loc.uModel, false, m);
-      gl.uniform3fv(program.loc.uColor, o.color);
+      gl.uniform3fv(program.loc.uColor, paint);
       gl.uniform3fv(program.loc.uGlow, glow);
       gl.uniform1f(program.loc.uAlpha, Math.min(1, k * 1.5));
       gl.bindBuffer(gl.ARRAY_BUFFER, o.geometry.position);

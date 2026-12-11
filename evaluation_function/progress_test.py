@@ -262,6 +262,37 @@ class TestProgress(unittest.TestCase):
         self.assertEqual(state["events"][-1]["state"], "failed")
         self.assertIn("camera", state["events"][-1]["message"])
 
+    def test_failed_relations_are_passed_as_problems(self):
+        """Złe pary kół są tylko w relacjach etapu (gear_meshes ma same
+        poprawne) — strona dostaje je z częściami i powodem."""
+        _write(self.config.ASSEMBLY_CHECK_PATH, {
+            "gear_meshes": [], "drive_train": [], "assemblies": [{
+                "name": "Stage", "verdict": "FAILED", "reasons": ["x"],
+                "relations": [
+                    {"type": "same_axis", "result": "OK",
+                     "roles": ["gear_big#1", "long_spacer#1"],
+                     "parts": ["P1", "P4"], "measurement": {}},
+                    {"type": "mesh", "result": "ERROR",
+                     "roles": ["driving_gear#1", "gear_big#1"],
+                     "parts": ["P2", "P1"],
+                     "detail": "axis distance does not match a mesh",
+                     "measurement": {
+                         "a_section": "main", "b_section": "big",
+                         "center_distance_mm": 17.4, "required_mm": 15.0,
+                         "deviation_mm": 2.4}},
+                    {"type": "mesh", "result": "ERROR",
+                     "roles": ["gear_big#1", "gear_big#2"],
+                     "parts": ["P1", None],
+                     "detail": "missing part: gear_big#2"}]}]})
+        reporter = progress.Reporter.__new__(progress.Reporter)
+        reporter.config = self.config
+        wrong, missing = reporter._data_check()["assemblies"][0]["problems"]
+        self.assertEqual(wrong["parts"], ["P2", "P1"])
+        self.assertEqual(wrong["b_section"], "big")
+        self.assertEqual(wrong["deviation_mm"], 2.4)
+        self.assertEqual(missing["parts"], ["P1", None])
+        self.assertIsNone(missing["deviation_mm"])
+
     def test_broken_store_does_not_raise(self):
         store = _BrokenStore()
         reporter = self._run_all(store)     # bez wyjątku

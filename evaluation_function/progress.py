@@ -547,7 +547,8 @@ class Reporter:
                        "reasons": a.get("reasons") or [],
                        "uncertain": a.get("uncertain") or [],
                        "counts": a.get("counts"),
-                       "binding": a.get("binding")}
+                       "binding": a.get("binding"),
+                       "problems": self._problems(a)}
                       for a in report.get("assemblies", [])]
         drive = [{"part": d.get("part"), "class": d.get("class_name"),
                   "driven": d.get("driven"),
@@ -558,6 +559,27 @@ class Reporter:
         return {"inventory": report.get("inventory"),
                 "meshes": report.get("gear_meshes") or [],
                 "drive_train": drive, "assemblies": assemblies}
+
+    @staticmethod
+    def _problems(assembly):
+        """Niespełnione relacje etapu z częściami, których dotyczą (strona
+        oznacza je na czerwono). gear_meshes zawiera tylko poprawne
+        zazębienia, więc złe pary są wyłącznie tutaj. parts: None = część,
+        której brakuje (jej klasa w roles)."""
+        problems = []
+        for relation in assembly.get("relations") or []:
+            if relation.get("result") != "ERROR":
+                continue
+            measured = relation.get("measurement") or {}
+            problems.append({
+                "type": relation.get("type"),
+                "roles": relation.get("roles") or [],
+                "parts": relation.get("parts") or [],
+                "detail": relation.get("detail") or "",
+                **{key: measured.get(key) for key in (
+                    "a_section", "b_section", "center_distance_mm",
+                    "required_mm", "deviation_mm")}})
+        return problems
 
     def _finish_run(self, failed):
         check = next((e["data"] for e in reversed(self.events)
