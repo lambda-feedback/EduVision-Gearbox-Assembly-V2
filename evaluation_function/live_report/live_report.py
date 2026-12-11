@@ -53,7 +53,12 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageOps
 
-REPORT_FILE = Path(__file__).resolve().parent / "report.html"
+# Strona raportu GearBox (evaluation_function/report/) — wspólna dla
+# wszystkich zestawów: report.html + modele części do widoku 3D.
+REPORT_DIR = Path(__file__).resolve().parent.parent / "report"
+REPORT_FILE = REPORT_DIR / "report.html"
+STATIC_PATTERNS = ("report.html", "models/*.stl")
+STATIC_MANIFEST = "static.json"   # skróty wgranych plików strony
 REPORT = "report.html"
 INDEX = "index.json"
 STATUS = "status.json"
@@ -415,14 +420,29 @@ class LiveReport:
                         "application/json; charset=utf-8")
 
     def _sync_report(self):
-        """Wrzuca report.html do <root>/, gdy go brak albo jest inny."""
+        """Wrzuca stronę (report.html + models/*.stl) do <root>/, gdy jej
+        brak albo jest inna. Porównanie po skrótach z <root>/static.json —
+        bez pobierania samych plików przy każdym zgłoszeniu."""
         if not REPORT_FILE.is_file():
             raise LiveReportError(f"missing {REPORT_FILE}")
-        local = REPORT_FILE.read_bytes()
-        if self._store.get(REPORT) == local:
-            return False
-        self._store.put(REPORT, local, "text/html; charset=utf-8")
-        return True
+        files = {p.relative_to(REPORT_DIR).as_posix(): p
+                 for pattern in STATIC_PATTERNS
+                 for p in sorted(REPORT_DIR.glob(pattern)) if p.is_file()}
+        local = {name: hashlib.sha256(path.read_bytes()).hexdigest()
+                 for name, path in files.items()}
+        try:
+            remote = json.loads(self._store.get(STATIC_MANIFEST) or b"{}")
+        except ValueError:
+            remote = {}
+        changed = [name for name in local if remote.get(name) != local[name]]
+        for name in changed:
+            ctype = ("text/html; charset=utf-8" if name.endswith(".html")
+                     else _guess_type(name))
+            self._store.put(name, files[name].read_bytes(), ctype)
+        if changed or remote != local:
+            self._store.put(STATIC_MANIFEST, json.dumps(local).encode(),
+                            "application/json")
+        return bool(changed)
 
 
 # ===================================================== magazyn: S3

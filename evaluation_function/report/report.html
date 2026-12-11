@@ -1,0 +1,1538 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GearBox analysis</title>
+<!--
+  Live GearBox analysis report. Every second the page fetches
+  <base>/<run>/state.json (written by evaluation_function/progress.py)
+  and shows the stage events it has not shown yet (seq field).
+
+  URL parameters:
+    run=<id>              submission (hash of the photos) — required
+    base=<url>            data folder (default: same folder as the page)
+    models=<url>          folder with the part STL files (default: models)
+    replay=1              replay a finished analysis with its real timing
+    speed=<number>        replay speed (default 1)
+-->
+<style>
+:root {
+  --bg: #f6f7fb; --panel: #ffffff; --text: #18202f; --muted: #5d6676;
+  --line: #e3e7ef; --accent: #2563eb; --ok: #16a34a; --bad: #dc2626;
+  --warn: #d97706; --shadow: 0 1px 2px rgba(16,24,40,.06), 0 4px 16px rgba(16,24,40,.06);
+  --c-gear_big: #2563eb; --c-gear_small: #60a5fa; --c-driving_gear: #f59e0b;
+  --c-engine: #64748b; --c-long_spacer: #10b981; --c-short_spacer: #a855f7;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0f141c; --panel: #171e29; --text: #e8ecf3; --muted: #9aa5b5;
+    --line: #273142; --accent: #60a5fa; --ok: #22c55e; --bad: #f87171;
+    --warn: #fbbf24; --shadow: none;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0f141c; --panel: #171e29; --text: #e8ecf3; --muted: #9aa5b5;
+  --line: #273142; --accent: #60a5fa; --ok: #22c55e; --bad: #f87171;
+  --warn: #fbbf24; --shadow: none;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--text);
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+main { max-width: 1040px; margin: 0 auto; padding: 20px 16px 48px; }
+.panel {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+  box-shadow: var(--shadow); padding: 18px; margin-top: 16px;
+}
+h1 { font-size: 20px; margin: 0; display: flex; align-items: center; gap: 10px; }
+h2 { font-size: 15px; margin: 0 0 12px; color: var(--muted); font-weight: 600;
+     text-transform: uppercase; letter-spacing: .04em; }
+.logo { width: 30px; height: 30px; color: var(--accent); }
+.running .logo { animation: spin 2.4s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* --- status and progress bar --- */
+#status { margin: 12px 0 10px; min-height: 22px; font-weight: 500; }
+#status.fade { animation: fadein .4s ease; }
+@keyframes fadein { from { opacity: 0; transform: translateY(3px); } }
+.bar { height: 10px; border-radius: 99px; background: var(--line); overflow: hidden; position: relative; }
+.bar > i {
+  position: absolute; inset: 0 auto 0 0; width: 0; border-radius: 99px;
+  background: linear-gradient(90deg, var(--accent), #7c3aed);
+  transition: width .6s ease;
+}
+.running .bar > i::after {
+  content: ""; position: absolute; inset: 0;
+  background: linear-gradient(90deg, transparent, rgba(255,255,255,.45), transparent);
+  animation: shimmer 1.4s linear infinite;
+}
+@keyframes shimmer { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+.bar-meta { display: flex; justify-content: space-between; color: var(--muted); font-size: 13px; margin-top: 6px; }
+
+.steps { list-style: none; padding: 0; margin: 16px 0 0; display: grid;
+         grid-template-columns: repeat(6, 1fr); gap: 8px; }
+.steps li { text-align: center; font-size: 12px; color: var(--muted); }
+.steps .dot {
+  width: 30px; height: 30px; margin: 0 auto 4px; border-radius: 50%;
+  display: grid; place-items: center; border: 2px solid var(--line);
+  background: var(--panel); font-weight: 700; transition: all .3s;
+}
+.steps li.active .dot { border-color: var(--accent); color: var(--accent);
+                        box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 18%, transparent); }
+.steps li.done .dot { background: var(--ok); border-color: var(--ok); color: #fff; }
+.steps li.failed .dot { background: var(--bad); border-color: var(--bad); color: #fff; }
+.steps li.active, .steps li.done { color: var(--text); }
+.steps li.skipped { opacity: .45; }
+#explain { color: var(--muted); font-size: 13px; margin: 12px 0 0; min-height: 19px; }
+
+.fact { margin-top: 14px; padding: 10px 14px; border-radius: 10px; font-size: 14px;
+        background: color-mix(in srgb, var(--accent) 10%, transparent);
+        border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent); }
+.fact b { color: var(--accent); }
+#fact-text { transition: opacity .4s; }
+#fact-text.out { opacity: 0; }
+/* --- photo viewer (click a photo) --- */
+.photo { cursor: zoom-in; }
+.photo:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+#lightbox { position: fixed; inset: 0; z-index: 20; background: rgba(5, 8, 12, .94);
+            display: flex; flex-direction: column; align-items: center; justify-content: center;
+            padding: 56px 12px 12px; color: #e8ecf3; }
+#lightbox.hidden { display: none; }
+.lb-bar { position: absolute; top: 0; left: 0; right: 0; display: flex; align-items: center; gap: 10px;
+          padding: 10px 14px; }
+.lb-title { flex: 1; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lb-btn { background: rgba(255,255,255,.1); color: inherit; border: 1px solid rgba(255,255,255,.18);
+          border-radius: 8px; padding: 6px 12px; font: inherit; font-size: 14px; cursor: pointer; }
+.lb-btn:hover { background: rgba(255,255,255,.18); }
+.lb-stage { position: relative; display: inline-block; line-height: 0; touch-action: pan-y; }
+.lb-stage img { display: block; max-width: calc(100vw - 24px); max-height: calc(100vh - 130px); border-radius: 8px; }
+.lb-stage svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.lb-stage .mask { stroke-dasharray: none; stroke-dashoffset: 0; fill-opacity: .3; animation: none; }
+.lb-stage .tag { stroke-dasharray: none; stroke-dashoffset: 0; animation: none; }
+.lb-stage text { fill: #fff; stroke: rgba(0,0,0,.85); paint-order: stroke; font-weight: 700;
+                 font-family: system-ui, sans-serif; text-anchor: middle; }
+.lb-stage.no-outlines svg { display: none; }
+.lb-nav { position: absolute; top: 50%; transform: translateY(-50%); width: 44px; height: 64px; font-size: 26px;
+          background: rgba(255,255,255,.08); border: 0; color: inherit; border-radius: 10px; cursor: pointer; }
+.lb-nav:hover { background: rgba(255,255,255,.18); }
+.lb-prev { left: 8px; } .lb-next { right: 8px; }
+.lb-info { margin-top: 10px; font-size: 14px; text-align: center; max-width: 640px; color: #c7cfdb; }
+.lb-info.bad { color: #fca5a5; }
+
+/* --- result stamp --- */
+#result .verdict.stamp { display: inline-block; border: 4px solid currentColor; border-radius: 12px;
+                         padding: 2px 18px; transform: rotate(-4deg); letter-spacing: .06em;
+                         margin-bottom: 10px; }
+#result .verdict.stamp.animate { animation: stamp .6s cubic-bezier(.2, 1.5, .4, 1) .25s both; }
+@keyframes stamp {
+  0% { transform: scale(2.8) rotate(-16deg); opacity: 0; }
+  55% { opacity: 1; }
+  75% { transform: scale(.94) rotate(-3deg); }
+  100% { transform: scale(1) rotate(-4deg); }
+}
+#result.thud { animation: thud .35s ease .7s; }
+@keyframes thud { 30% { transform: translateY(3px) scale(.995); } }
+
+/* --- photos --- */
+.photos { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.photos-hint { margin: -4px 0 12px; font-size: 13px; color: var(--muted); }
+.photos-hint.hidden { display: none; }
+.photo { position: relative; border-radius: 10px; overflow: hidden; background: #0b0f15;
+         aspect-ratio: 1 / 1; display: flex; align-items: center; justify-content: center;
+         animation: pop .45s cubic-bezier(.2,.9,.3,1.3) both; }
+@keyframes pop { from { opacity: 0; transform: scale(.85); } }
+.photo .frame { position: relative; max-width: 100%; max-height: 100%; }
+.photo img { display: block; width: 100%; height: 100%; }
+.photo svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+.photo .cap { position: absolute; left: 0; right: 0; bottom: 0; padding: 18px 8px 6px;
+              font-size: 13px; color: #fff; background: linear-gradient(transparent, rgba(0,0,0,.7)); }
+.photo .badge { position: absolute; top: 6px; right: 6px; font-size: 12px; font-weight: 700;
+                padding: 2px 7px; border-radius: 99px; color: #fff; background: var(--ok); }
+.photo.rejected img { filter: grayscale(1) brightness(.7); }
+.photo.rejected .badge { background: var(--bad); }
+.photo.scanning::after {
+  content: ""; position: absolute; left: 0; right: 0; height: 30%;
+  background: linear-gradient(transparent, color-mix(in srgb, var(--accent) 55%, transparent), transparent);
+  animation: scan 1.2s ease-in-out infinite alternate;
+}
+@keyframes scan { from { top: -30%; } to { top: 100%; } }
+.tag { fill: rgba(34,197,94,.18); stroke: #22c55e; stroke-width: 18;
+       stroke-dasharray: 4000; stroke-dashoffset: 4000; animation: draw 1s ease forwards; }
+.mask { stroke-width: 10; fill-opacity: 0; stroke-dasharray: 20000; stroke-dashoffset: 20000;
+        animation: draw 1.1s ease forwards, fill .5s ease forwards; }
+@keyframes draw { to { stroke-dashoffset: 0; } }
+@keyframes fill { to { fill-opacity: .35; } }
+.empty { color: var(--muted); font-size: 14px; }
+
+/* --- parts --- */
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip { display: inline-flex; align-items: center; gap: 8px; padding: 6px 12px 6px 8px;
+        border-radius: 99px; border: 1px solid var(--line); font-size: 14px;
+        animation: pop .4s ease both; }
+.chip i { width: 14px; height: 14px; border-radius: 50%; display: inline-block; }
+.chip b { font-variant-numeric: tabular-nums; }
+
+/* --- assembly --- */
+.assembly-wrap { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+#assembly { width: 100%; aspect-ratio: 4 / 3; background: color-mix(in srgb, var(--line) 35%, transparent);
+            border-radius: 12px; }
+#assembly3d { display: block; width: 100%; aspect-ratio: 4 / 3; border-radius: 12px; cursor: grab;
+              touch-action: pan-y; background: radial-gradient(circle at 50% 35%, #243044, #121821 75%); }
+#assembly3d:active { cursor: grabbing; }
+#assembly3d.hidden { display: none; }
+#assembly3d.hidden + svg { display: block; }
+#assembly3d:not(.hidden) + svg { display: none; }
+.hint { margin: 6px 0 0; font-size: 12px; color: var(--muted); text-align: center; }
+.meshes li[data-a] { cursor: default; border-radius: 6px; }
+.meshes li[data-a]:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+.part { opacity: 0; animation: flyin .7s cubic-bezier(.2,.9,.3,1.15) forwards; }
+@keyframes flyin { from { opacity: 0; transform: translateY(-14px) scale(.6); } to { opacity: 1; transform: none; } }
+.meshes { list-style: none; margin: 0; padding: 0; font-size: 14px; }
+.meshes li { padding: 7px 0; border-bottom: 1px solid var(--line); display: flex; gap: 8px; align-items: baseline; }
+.meshes li:last-child { border-bottom: 0; }
+.ok { color: var(--ok); } .bad { color: var(--bad); } .muted { color: var(--muted); }
+.ratio { font-size: 13px; color: var(--muted); margin-top: 10px; }
+
+/* --- result --- */
+#result { display: none; text-align: center; padding: 26px 18px; }
+#result.show { display: block; animation: pop .5s cubic-bezier(.2,.9,.3,1.3) both; }
+#result .verdict { font-size: 30px; font-weight: 800; letter-spacing: .02em; }
+#result.passed { border-color: var(--ok); box-shadow: 0 0 0 4px color-mix(in srgb, var(--ok) 15%, transparent); }
+#result.passed .verdict { color: var(--ok); }
+#result.failed { border-color: var(--bad); }
+#result.failed .verdict { color: var(--bad); }
+#stalled { text-align: center; padding: 26px 18px; border-color: var(--warn); }
+#stalled .verdict { font-size: 26px; font-weight: 800; color: var(--warn); }
+.tip { margin: 12px auto 0; max-width: 520px; padding: 10px 14px; border-radius: 10px; font-size: 14px;
+       background: color-mix(in srgb, var(--warn) 12%, transparent); }
+.tip b { color: var(--warn); }
+.switch-note { flex-basis: 100%; margin: 4px 0 0; font-size: 13px; color: var(--muted); }
+.switch-note i { display: inline-block; width: 10px; height: 10px; border-radius: 50%;
+                 margin-right: 8px; vertical-align: middle; }
+#result ul { text-align: left; display: inline-block; margin: 10px 0 0; color: var(--muted); padding-left: 20px; }
+#result li { margin: 4px 0; }
+#result .stage-name { margin: 4px 0 0; color: var(--muted); font-size: 14px; }
+footer { color: var(--muted); font-size: 12px; margin-top: 18px; text-align: center; word-break: break-all; }
+.hidden { display: none; }
+
+@media (max-width: 720px) {
+  .assembly-wrap { grid-template-columns: 1fr; }
+  .steps { grid-template-columns: repeat(3, 1fr); row-gap: 12px; }
+  .photos { grid-template-columns: repeat(2, 1fr); }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 1ms !important; animation-iteration-count: 1 !important;
+                           transition-duration: 1ms !important; }
+}
+</style>
+</head>
+<body>
+<main id="app">
+  <section class="panel">
+    <h1>
+      <svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M19.4 13a7.5 7.5 0 0 0 0-2l2.1-1.6-2-3.5-2.5 1a7.4 7.4 0 0 0-1.7-1L15 3h-4l-.4 2.6a7.4 7.4 0 0 0-1.7 1l-2.5-1-2 3.5L6.6 11a7.5 7.5 0 0 0 0 2l-2.1 1.6 2 3.5 2.5-1a7.4 7.4 0 0 0 1.7 1L11 21h4l.4-2.6a7.4 7.4 0 0 0 1.7-1l2.5 1 2-3.5zM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z"/></svg>
+      GearBox analysis
+    </h1>
+    <div id="status">Connecting…</div>
+    <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100"><i id="bar"></i></div>
+    <div class="bar-meta"><span id="percent">0%</span><span id="clock"></span></div>
+    <ol class="steps" id="steps"></ol>
+    <p id="explain"></p>
+    <div class="fact hidden" id="fact"><b>Did you know?</b> <span id="fact-text"></span></div>
+  </section>
+
+  <section class="panel" id="photos-panel">
+    <h2>Your photos</h2>
+    <p class="photos-hint hidden" id="photos-hint">Tap a photo to see it larger, with the name of every part.</p>
+    <div class="photos" id="photos"><p class="empty">Photos appear here once the analysis starts.</p></div>
+  </section>
+
+  <section class="panel hidden" id="parts-panel">
+    <h2>Parts found</h2>
+    <div class="chips" id="chips"></div>
+  </section>
+
+  <section class="panel hidden" id="assembly-panel">
+    <h2>Your gearbox</h2>
+    <div class="assembly-wrap">
+      <div class="view">
+        <canvas id="assembly3d" class="hidden" role="img" aria-label="3D view of the detected gearbox"></canvas>
+        <svg id="assembly" role="img" aria-label="Side view of the detected gearbox"></svg>
+        <p class="hint hidden" id="hint3d">Drag to turn the model</p>
+      </div>
+      <div>
+        <ul class="meshes" id="meshes"></ul>
+        <p class="ratio" id="ratio"></p>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel hidden" id="stalled">
+    <div class="verdict">NOT FINISHED</div>
+    <p>The analysis seems to have stopped. Please submit your photos again.
+       If this keeps happening, tell your teacher.</p>
+  </section>
+
+  <section class="panel" id="result"></section>
+  <footer id="footer"></footer>
+</main>
+
+<div id="lightbox" class="hidden" role="dialog" aria-modal="true" aria-label="Photo preview">
+  <div class="lb-bar">
+    <span class="lb-title" id="lb-title"></span>
+    <button class="lb-btn" id="lb-outlines" type="button">Hide outlines</button>
+    <button class="lb-btn" id="lb-close" type="button" aria-label="Close">✕</button>
+  </div>
+  <button class="lb-nav lb-prev" id="lb-prev" type="button" aria-label="Previous photo">‹</button>
+  <div class="lb-stage" id="lb-stage"><img id="lb-img" alt=""><svg id="lb-svg"></svg></div>
+  <button class="lb-nav lb-next" id="lb-next" type="button" aria-label="Next photo">›</button>
+  <p class="lb-info" id="lb-info"></p>
+</div>
+
+<script>
+"use strict";
+// ---------------------------------------------------------------- settings
+const params = new URLSearchParams(location.search);
+const RUN = params.get("run") || params.get("hash") || "";   // ?hash= — link from LiveReport
+const BASE = (params.get("base") || ".").replace(/\/$/, "");
+const REPLAY = params.get("replay") === "1";
+const SPEED = Math.max(0.1, parseFloat(params.get("speed") || "1"));
+const STATE_URL = `${BASE}/${RUN}/state.json`;
+const MODELS = (params.get("models") || "models").replace(/\/$/, "");   // part STL files
+const REDUCED = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+// Steps on the stepper (exif counts together with tag). Weights = typical
+// share of the analysis time — only used for the progress bar width.
+const STEPS = [
+  {key: "tag", label: "Marker", explain: "Every photo is searched for the square marker on the base. It tells us the scale and where each photo was taken from."},
+  {key: "camera", label: "Cameras", explain: "From the marker we work out the position and angle of the phone for every photo."},
+  {key: "yolo", label: "Parts", explain: "A neural network finds the gears, the motor and the spacers in each photo."},
+  {key: "cad", label: "3D fit", explain: "3D models of the parts are fitted to their outlines in each photo."},
+  {key: "fuse", label: "3D model", explain: "The photos are combined, so every part gets one position in 3D."},
+  {key: "check", label: "Check", explain: "We check the parts, which gears mesh and the distances between their axes."},
+];
+const WEIGHTS = {tag: 4, exif: 1, camera: 1, yolo: 12, cad: 4, fuse: 8, check: 1};
+const CLASS_LABELS = {gear_big: "Gear", gear_small: "Pinion", driving_gear: "Driving gear",
+                      engine: "Motor", long_spacer: "Long spacer", short_spacer: "Short spacer"};
+// Part sizes for the side view (mm, as in the app's config.py).
+const RADIUS = {gear_big: 12, driving_gear: 3, engine: 6, long_spacer: 2.4, short_spacer: 2.4};
+const PINION_RADIUS = 3;
+const STALL_MS = 120000;             // no new event for this long = analysis stopped
+const MOTOR_TURNS_PER_S = 0.9;       // motor turns on screen (not the real 8000 rpm)
+
+const $ = id => document.getElementById(id);
+const SVGNS = "http://www.w3.org/2000/svg";
+const svgEl = (tag, attrs = {}) => {
+  const el = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  return el;
+};
+const color = cls => getComputedStyle(document.documentElement).getPropertyValue(`--c-${cls}`).trim() || "#888";
+
+// ---------------------------------------------------------------- page state
+let ui = null;           // view state of the current analysis
+let started = null;      // "started" from state.json (new analysis = new value)
+let finished = false;
+
+function resetUi() {
+  ui = {lastSeq: 0, done: new Set(), active: null, yolo: 0, photos: {}, order: [],
+        t0: performance.now(), tLast: 0, spinners: [], animating: false};
+  document.body.classList.add("running");
+  $("status").textContent = "Waiting for the analysis…";
+  $("bar").style.width = "0%";
+  $("percent").textContent = "0%";
+  $("steps").innerHTML = STEPS.map(s => `<li data-key="${s.key}"><div class="dot">${STEPS.indexOf(s) + 1}</div>${s.label}</li>`).join("");
+  $("photos").innerHTML = '<p class="empty">Photos appear here once the analysis starts.</p>';
+  $("photos-hint").classList.add("hidden");
+  $("chips").innerHTML = "";
+  $("parts-panel").classList.add("hidden");
+  $("assembly-panel").classList.add("hidden");
+  $("assembly").innerHTML = "";
+  viewer.clear();
+  lightbox.close();
+  $("meshes").innerHTML = "";
+  $("ratio").textContent = "";
+  $("result").className = "panel";
+  $("result").innerHTML = "";
+  $("explain").textContent = "";
+  $("footer").textContent = RUN ? `Submission ${RUN}` : "";
+  ui.assemblies = null;
+  ui.accepted = undefined;
+  ui.lastChange = performance.now();
+  ui.stalled = false;
+  $("stalled").classList.add("hidden");
+  startFacts();
+}
+
+// ---------------------------------------------------------------- polling
+async function poll() {
+  let delay = finished ? 5000 : 1000;
+  try {
+    const response = await fetch(`${STATE_URL}?t=${Date.now()}`, {cache: "no-store"});
+    if (response.status === 404) {
+      if (!ui) resetUi();
+      $("status").textContent = "Waiting for the analysis to start… Submit your photos to begin.";
+    } else if (response.ok) {
+      const state = await response.json();
+      if (REPLAY && state.finished) return replay(state);
+      handle(state);
+    } else {
+      $("status").textContent = `Cannot load progress (HTTP ${response.status}). Retrying…`;
+    }
+  } catch (error) {
+    $("status").textContent = "Connection problem. Retrying…";
+  }
+  checkStall();
+  setTimeout(poll, delay);
+}
+
+// No new event for STALL_MS while the analysis is not finished -> it most likely
+// stopped (instance crash, platform time limit). Polling continues; the warning
+// disappears if events start arriving again.
+function checkStall() {
+  if (!ui || finished || ui.lastSeq === 0 || ui.stalled) return;
+  if (performance.now() - ui.lastChange < STALL_MS) return;
+  ui.stalled = true;
+  document.body.classList.remove("running");
+  stopFacts();
+  $("status").textContent = "The analysis seems to have stopped.";
+  $("stalled").classList.remove("hidden");
+}
+
+function handle(state) {
+  if (state.started !== started) {        // new analysis (also for the same photos)
+    started = state.started;
+    finished = false;
+    resetUi();
+    // Watched live = the analysis was still running when we first saw it;
+    // the celebration plays only then (not on every reopening of the link).
+    ui.live = !state.finished;
+  }
+  for (const event of state.events) {
+    if (event.seq > ui.lastSeq) {
+      if (ui.stalled) {                     // it was only slow — back to normal
+        ui.stalled = false;
+        $("stalled").classList.add("hidden");
+        document.body.classList.add("running");
+      }
+      apply(event);
+      ui.lastSeq = event.seq;
+      ui.lastChange = performance.now();
+    }
+  }
+  finished = !!state.finished;
+  if (finished) document.body.classList.remove("running");
+}
+
+// Replay of a finished analysis with the real gaps between events.
+function replay(state) {
+  started = state.started;
+  resetUi();
+  ui.live = true;
+  const begin = performance.now();
+  for (const event of state.events) {
+    setTimeout(() => {
+      apply(event);
+      ui.lastSeq = event.seq;
+      if (event.stage === "result") document.body.classList.remove("running");
+    }, event.t * 1000 / SPEED);
+  }
+  const tick = () => {
+    if (!document.body.classList.contains("running")) return;
+    ui.tLast = (performance.now() - begin) / 1000 * SPEED;
+    setTimeout(tick, 250);
+  };
+  tick();
+}
+
+// ---------------------------------------------------------------- events
+function apply(event) {
+  ui.tLast = event.t;
+  const stage = event.stage === "exif" ? "tag" : event.stage;
+  setStatus(event.message);
+  if (event.state === "started") setActive(stage);
+  if (event.state === "progress" && event.progress) ui.yolo = event.progress.done / (event.progress.total || 1);
+  if (event.state === "done" || event.state === "failed") {
+    // exif belongs to the Marker step, which is already done after tag
+    // (in no-marker mode exif does not run at all); only its failure shows.
+    if (event.stage !== "exif" || event.state === "failed") markStep(stage, event.state);
+    ui.done.add(event.stage);
+  }
+  const handler = HANDLERS[`${event.stage}:${event.state}`];
+  if (handler) handler(event.data || {}, event);
+  updateBar();
+}
+
+function setStatus(text) {
+  const el = $("status");
+  el.textContent = text;
+  el.classList.remove("fade");
+  void el.offsetWidth;          // restart the animation
+  el.classList.add("fade");
+}
+
+function setActive(stage) {
+  const step = STEPS.find(s => s.key === stage);
+  if (!step) return;
+  ui.active = stage;
+  // Earlier steps that never ran were skipped by the analysis
+  // (no-marker mode, or a 3D step failed and it went straight to the check).
+  for (const earlier of STEPS.slice(0, STEPS.indexOf(step))) {
+    const li = $("steps").querySelector(`[data-key="${earlier.key}"]`);
+    if (li.classList.contains("done") || li.classList.contains("failed")) continue;
+    li.classList.remove("active");
+    li.classList.add("skipped");
+    li.querySelector(".dot").textContent = "–";
+    li.title = "Skipped";
+    ui.done.add(earlier.key);                 // counts as finished for the progress bar
+  }
+  for (const li of $("steps").children) {
+    if (li.dataset.key === stage && !li.classList.contains("done")) li.classList.add("active");
+  }
+  $("explain").textContent = step.explain;
+}
+
+function markStep(stage, state) {
+  const li = $("steps").querySelector(`[data-key="${stage}"]`);
+  if (!li) return;
+  li.classList.remove("active");
+  li.classList.add(state === "done" ? "done" : "failed");
+  li.querySelector(".dot").textContent = state === "done" ? "✓" : "!";
+}
+
+function updateBar() {
+  const total = Object.values(WEIGHTS).reduce((a, b) => a + b, 0);
+  let done = 0;
+  for (const [key, weight] of Object.entries(WEIGHTS)) {
+    if (ui.done.has(key)) done += weight;
+    else if (key === "yolo") done += weight * Math.min(1, ui.yolo);
+  }
+  if (ui.done.has("result")) done = total;
+  const percent = Math.round(100 * done / total);
+  $("bar").style.width = `${percent}%`;
+  $("bar").parentElement.setAttribute("aria-valuenow", percent);
+  $("percent").textContent = `${percent}%`;
+}
+
+setInterval(() => {
+  if (!ui) return;
+  $("clock").textContent = ui.tLast ? `${ui.tLast.toFixed(0)} s` : "";
+}, 500);
+
+// ---------------------------------------------------------------- stages
+const HANDLERS = {
+  "tag:done": data => {
+    ui.accepted = data.accepted;
+    $("photos").innerHTML = "";
+    ui.order = [];
+    (data.images || []).forEach((image, index) => {
+      const card = photoCard(image, index);
+      $("photos").appendChild(card);
+      ui.photos[image.name] = {card, image, detections: null};
+      card.tabIndex = 0;
+      card.setAttribute("role", "button");
+      card.setAttribute("aria-label", `Open ${image.name}`);
+      card.addEventListener("click", () => lightbox.open(image.name));
+      card.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); lightbox.open(image.name); } });
+      if (image.status === "ACCEPTED") ui.order.push(image.name);
+    });
+    $("photos-hint").classList.toggle("hidden", !(data.images || []).length);
+  },
+  "yolo:started": data => {
+    if (data.all_images) useAllPhotos();
+    scanPhoto(0);
+  },
+  "yolo:progress": (data, event) => scanPhoto(event.progress.done),
+  "yolo:done": data => {
+    scanPhoto(-1);
+    const counts = {};
+    (data.images || []).forEach((image, index) => {
+      const photo = ui.photos[image.name];
+      if (!photo) return;
+      const svg = photo.card.querySelector("svg");
+      image.detections.forEach((det, i) => {
+        if (!det.polygon || det.polygon.length < 3) return;
+        const polygon = svgEl("polygon", {
+          points: det.polygon.map(p => p.join(",")).join(" "),
+          class: "mask", fill: color(det.class), stroke: color(det.class),
+        });
+        polygon.style.animationDelay = `${index * 0.25 + i * 0.04}s, ${index * 0.25 + i * 0.04 + 0.7}s`;
+        svg.appendChild(polygon);
+      });
+      const n = image.detections.length;
+      photo.card.querySelector(".badge").textContent = `${n} part${n === 1 ? "" : "s"}`;
+      photo.detections = image.detections;
+    });
+    lightbox.refresh();
+    for (const [cls, count] of Object.entries(data.max_counts || {})) counts[cls] = count;
+    showChips(counts, "per photo (most)");
+  },
+  "cad:done": data => {
+    const byImage = {};
+    for (const part of data.parts || []) {
+      (byImage[part.image] = byImage[part.image] || []).push(part.iou || 0);
+    }
+    for (const [name, ious] of Object.entries(byImage)) {
+      const photo = ui.photos[name];
+      if (!photo || photo.image.status !== "ACCEPTED") continue;
+      const mean = ious.reduce((a, b) => a + b, 0) / ious.length;
+      photo.card.querySelector(".cap").textContent = `${name} · 3D fit ${(mean * 100).toFixed(0)}%`;
+    }
+  },
+  "fuse:done": data => {
+    showChips(data.counts || {}, "in 3D");
+    showSwitched(data.parts || []);
+    drawAssembly(data);
+  },
+  "check:done": data => { ui.assemblies = data.assemblies || []; showCheck(data); },
+  "result:done": data => showResult(data),
+  "result:failed": (data, event) => showResult({verdict: "CANNOT ASSESS", message: event.message, error: true}),
+};
+
+function photoCard(image, index) {
+  const card = document.createElement("div");
+  card.className = "photo" + (image.status === "ACCEPTED" ? "" : " rejected");
+  card.style.animationDelay = `${index * 0.08}s`;
+  const thumb = image.thumb;
+  const width = image.width || (thumb && thumb.width) || 3;
+  const height = image.height || (thumb && thumb.height) || 4;
+  // Square tiles; the photo (portrait or landscape) is fitted inside, so rows stay even.
+  const frame = document.createElement("div");
+  frame.className = "frame";
+  frame.style.aspectRatio = `${width} / ${height}`;
+  frame.style[width >= height ? "width" : "height"] = "100%";
+  card.appendChild(frame);
+  if (thumb) {
+    const img = document.createElement("img");
+    img.src = `${BASE}/${RUN}/${thumb.file}`;
+    img.alt = image.name;
+    frame.appendChild(img);
+  }
+  // Overlay in original-image pixels — report coordinates used as they are.
+  const svg = svgEl("svg", {viewBox: `0 0 ${width} ${height}`, preserveAspectRatio: "none"});
+  if (image.tag_corners) {
+    const tag = svgEl("polygon", {points: image.tag_corners.map(p => p.join(",")).join(" "), class: "tag"});
+    tag.style.animationDelay = `${0.3 + index * 0.08}s`;
+    svg.appendChild(tag);
+  }
+  frame.appendChild(svg);
+  const badge = document.createElement("span");
+  badge.className = "badge";
+  badge.textContent = image.status === "ACCEPTED" ? "Marker ✓" : "Not used";
+  card.appendChild(badge);
+  const cap = document.createElement("div");
+  cap.className = "cap";
+  cap.textContent = image.status === "ACCEPTED" ? image.name
+    : `${image.name}: ${photoHint(image.reasons || [])}`;
+  if (image.status !== "ACCEPTED") card.title = (image.reasons || []).join("\n");
+  card.appendChild(cap);
+  return card;
+}
+
+// Photo rejection reason (tag report) -> short hint for the student.
+function photoHint(reasons) {
+  const text = reasons.join(" ");
+  if (/cannot read/i.test(text)) return "this photo could not be opened.";
+  if (/multiple/i.test(text)) return "more than one marker is visible.";
+  if (/cut off|edge/i.test(text)) return "the marker is cut off — keep it fully in the photo.";
+  if (/hamming|decision_margin|confidence/i.test(text)) return "the marker is blurry or shiny — hold the phone steady.";
+  if (/not detected/i.test(text)) return "marker not found — keep the square marker visible and sharp.";
+  return reasons[0] || "marker not found.";
+}
+
+// Result reason (check_assembly) with student-friendly part names.
+function friendlyReason(text) {
+  const plain = text.replace(/\b(gear_big|gear_small|driving_gear|engine|long_spacer|short_spacer)\b/g,
+                             cls => (CLASS_LABELS[cls] || cls).toLowerCase());
+  const plural = plain.replace(/^(too many) ([a-z ]+?):/i, (m, many, part) => `${many} ${part}s:`);
+  return plural.charAt(0).toUpperCase() + plural.slice(1);
+}
+
+// No marker in any photo: the parts are detected in all photos (no 3D),
+// so photos without the marker are used too.
+function useAllPhotos() {
+  ui.order = Object.keys(ui.photos);
+  for (const name of ui.order) {
+    const {card, image} = ui.photos[name];
+    image.status = "ACCEPTED";
+    card.classList.remove("rejected");
+    card.removeAttribute("title");
+    card.querySelector(".badge").textContent = "Photo ✓";
+    card.querySelector(".cap").textContent = name;
+  }
+  $("explain").textContent = "No marker was found, so the parts are checked in each photo separately (without 3D).";
+}
+
+function scanPhoto(index) {
+  ui.order.forEach((name, i) => ui.photos[name].card.classList.toggle("scanning", i === index));
+}
+
+function showChips(counts, note) {
+  const entries = Object.entries(counts).filter(([, n]) => n > 0);
+  if (!entries.length) return;
+  $("parts-panel").classList.remove("hidden");
+  $("chips").innerHTML = "";
+  entries.forEach(([cls, n], i) => {
+    const chip = document.createElement("span");
+    chip.className = "chip";
+    chip.style.animationDelay = `${i * 0.06}s`;
+    chip.innerHTML = `<i style="background:${color(cls)}"></i>${CLASS_LABELS[cls] || cls} <b>×${n}</b>`;
+    $("chips").appendChild(chip);
+  });
+  const small = document.createElement("span");
+  small.className = "muted";
+  small.style.alignSelf = "center";
+  small.style.fontSize = "13px";
+  small.textContent = note;
+  $("chips").appendChild(small);
+}
+
+// Parts whose type was changed in 3D (e.g. a spacer that looked short in the
+// photos but whose length on the shaft matches the long one). Without this note
+// the photo labels and the 3D count disagree and the student cannot tell why.
+function showSwitched(parts) {
+  ui.switched = {};
+  const notes = [];
+  for (const part of parts) {
+    if (!part.switched_from) continue;
+    const from = CLASS_LABELS[part.switched_from] || part.switched_from;
+    const to = CLASS_LABELS[part.class] || part.class;
+    for (const id of part.observations || []) ui.switched[id] = {from, to};
+    notes.push({from, to, toClass: part.class});
+  }
+  ui.switchedNotes = notes;
+  for (const note of notes) {
+    const p = document.createElement("p");
+    p.className = "switch-note";
+    p.innerHTML = `<i style="background:${color(note.toClass)}"></i>`;
+    p.appendChild(document.createTextNode(
+      `In the photos one part looks like a ${note.from.toLowerCase()}, but its size in 3D matches a ` +
+      `${note.to.toLowerCase()}, so it is counted as a ${note.to.toLowerCase()}.`));
+    $("chips").appendChild(p);
+  }
+  lightbox.refresh();
+}
+
+// ---------------------------------------------------------------- assembly
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const norm = a => { const l = Math.hypot(...a) || 1; return a.map(x => x / l); };
+
+// Gear as an SVG path (module about 0.5 mm) — the teeth make rotation visible.
+function gearPath(r) {
+  const teeth = Math.max(8, Math.round(2 * r / 0.5));
+  const outer = r + 0.4, inner = r - 0.5, points = [];
+  for (let i = 0; i < teeth; i++) {
+    const a = 2 * Math.PI * i / teeth, s = Math.PI / teeth;
+    points.push([inner, a - s * 0.95], [outer, a - s * 0.45], [outer, a + s * 0.45], [inner, a + s * 0.95]);
+  }
+  return "M" + points.map(([rr, a]) => `${(rr * Math.cos(a)).toFixed(2)},${(rr * Math.sin(a)).toFixed(2)}`).join("L") + "Z";
+}
+
+// Assembly view: 3D (WebGL + STL models), or the side view (SVG) if 3D is not possible.
+function drawAssembly(data) {
+  if (!(data.parts || []).some(p => p.center_mm)) return;
+  $("assembly-panel").classList.remove("hidden");
+  const owner = ui;
+  viewer.show(data).then(ok => {
+    if (ui !== owner) return;                 // a new analysis started meanwhile
+    if (!ok) drawAssemblySvg(data);
+  });
+}
+
+function drawAssemblySvg(data) {
+  const parts = (data.parts || []).filter(p => p.center_mm);
+  if (!parts.length) return;
+  $("assembly-panel").classList.remove("hidden");
+  // View along the shafts (mean axis of the parts on shafts), with a slight
+  // depth offset so gears on one shaft do not fully cover each other.
+  let axis = null;
+  for (const p of parts) {
+    if (!p.axis || !p.shaft) continue;
+    const a = axis && dot(axis, p.axis) < 0 ? p.axis.map(x => -x) : p.axis;
+    axis = axis ? axis.map((x, i) => x + a[i]) : a.slice();
+  }
+  axis = norm(axis || [0, 1, 0]);
+  let u = cross([0, 0, 1], axis);
+  u = Math.hypot(...u) < 1e-6 ? [1, 0, 0] : norm(u);
+  const v = cross(axis, u);
+  const mean = [0, 1, 2].map(i => parts.reduce((s, p) => s + p.center_mm[i], 0) / parts.length);
+  const project = (c, extra = 0) => {
+    const d = [c[0] - mean[0], c[1] - mean[1], c[2] - mean[2]];
+    const depth = dot(d, axis) + extra;
+    return {x: dot(d, u) + depth * 1.1, y: -dot(d, v) - depth * 0.7, depth};
+  };
+  const items = [];
+  for (const p of parts) {
+    const r = RADIUS[p.class] || 3;
+    const sign = p.axis && dot(p.axis, axis) < 0 ? -1 : 1;
+    const center = project(p.center_mm);
+    items.push({part: p, r, ...center, kind: p.class});
+    if (p.class === "gear_big") {
+      // Pinion on the part's +Z side (about 2.5 mm in front of the big wheel).
+      const pinion = project(p.center_mm, sign * 2.5);
+      items.push({part: p, r: PINION_RADIUS, ...pinion, kind: "gear_small"});
+    }
+  }
+  items.sort((a, b) => a.depth - b.depth);
+  // Farther parts darker, so gears on several shafts do not merge into one blob.
+  const dMin = items[0].depth, dSpan = (items[items.length - 1].depth - dMin) || 1;
+  const pad = 16;
+  const xs = items.flatMap(i => [i.x - i.r, i.x + i.r]), ys = items.flatMap(i => [i.y - i.r, i.y + i.r]);
+  const [x0, x1, y0, y1] = [Math.min(...xs) - pad, Math.max(...xs) + pad, Math.min(...ys) - pad, Math.max(...ys) + pad];
+  const svg = $("assembly");
+  svg.innerHTML = "";
+  svg.setAttribute("viewBox", `${x0} ${y0} ${x1 - x0} ${y1 - y0}`);
+  ui.spinners = [];
+  items.forEach((item, i) => {
+    const outer = svgEl("g", {transform: `translate(${item.x.toFixed(2)} ${item.y.toFixed(2)})`});
+    const g = svgEl("g", {class: "part"});
+    g.style.animationDelay = `${i * 0.07}s`;
+    g.style.filter = `brightness(${(0.45 + 0.6 * (item.depth - dMin) / dSpan).toFixed(2)})`;
+    const fill = color(item.kind);
+    const spin = svgEl("g");
+    if (item.kind === "gear_big" || item.kind === "gear_small" || item.kind === "driving_gear") {
+      spin.appendChild(svgEl("path", {d: gearPath(item.r), fill, "fill-opacity": item.kind === "gear_big" ? 0.88 : 0.97,
+                                      stroke: "rgba(255,255,255,.55)", "stroke-width": 0.25}));
+      spin.appendChild(svgEl("line", {x1: 0, y1: 0, x2: item.r * 0.75, y2: 0, stroke: "rgba(255,255,255,.75)", "stroke-width": 0.5}));
+      spin.appendChild(svgEl("circle", {r: 0.9, fill: "rgba(0,0,0,.45)"}));
+    } else {
+      spin.appendChild(svgEl("circle", {r: item.r, fill, "fill-opacity": 0.85, stroke: "rgba(0,0,0,.3)", "stroke-width": 0.15}));
+      spin.appendChild(svgEl("circle", {r: 0.8, fill: "rgba(0,0,0,.45)"}));
+    }
+    const title = svgEl("title");
+    title.textContent = `${item.part.id}: ${CLASS_LABELS[item.kind] || item.kind}${item.part.status === "CONFIRMED" ? "" : ` (${item.part.status})`}`;
+    g.appendChild(title);
+    g.appendChild(spin);
+    outer.appendChild(g);
+    svg.appendChild(outer);
+    ui.spinners.push({id: item.part.id, el: spin, angle: 0, speed: 0});
+  });
+}
+
+function showCheck(data) {
+  // Rotation from the real gear ratio (drive_train): speed relative to the motor
+  // and direction. The motor turns slowly on screen — only the ratio matters.
+  const drive = {};
+  for (const d of data.drive_train || []) drive[d.part] = d;
+  for (const s of ui.spinners) {
+    const d = drive[s.id];
+    if (!d || !d.driven) continue;
+    const direction = /opposite/i.test(d.direction || "") ? -1 : 1;
+    s.speed = 360 * MOTOR_TURNS_PER_S * (d.speed_vs_motor || 0) * direction;
+  }
+  if (!REDUCED && !ui.animating) { ui.animating = true; requestAnimationFrame(rotate); }
+  ui.drive = drive;
+  ui.badMeshes = (data.meshes || []).filter(m => Math.abs(m.deviation_mm || 0) > (m.tolerance_mm || 1));
+  viewer.setDrive(drive, ui.badMeshes);
+
+  const list = $("meshes");
+  list.innerHTML = "";
+  for (const m of data.meshes || []) {
+    const ok = Math.abs(m.deviation_mm || 0) <= (m.tolerance_mm || 1);
+    const li = document.createElement("li");
+    li.dataset.a = m.a;
+    li.dataset.b = m.b;
+    li.addEventListener("pointerenter", () => viewer.highlight([m.a, m.b]));
+    li.addEventListener("pointerleave", () => viewer.highlight([]));
+    li.innerHTML = `<span class="${ok ? "ok" : "bad"}">${ok ? "✓" : "✗"}</span>
+      <span>${sectionName(m.a, m.a_section)} ↔ ${sectionName(m.b, m.b_section)}
+      <span class="muted">· ${(+m.center_distance_mm).toFixed(1)} mm (needs ${(+m.required_mm).toFixed(1)})</span></span>`;
+    list.appendChild(li);
+  }
+  // No meshing gears (e.g. a stage where the parts only lie on the base): no list at all.
+  const speeds = (data.drive_train || []).filter(d => d.driven && d.speed_vs_motor);
+  if (speeds.length) {
+    const slowest = Math.min(...speeds.map(d => d.speed_vs_motor));
+    if (slowest < 1) $("ratio").textContent = `The last gear turns ${(1 / slowest).toFixed(0)}× slower than the motor.`;
+  }
+}
+
+// "big"/"pinion" = section of a compound gear, "main" = driving gear on the motor.
+function sectionName(id, section) {
+  const names = {big: "gear", pinion: "pinion", main: "driving gear"};
+  return `${id} ${names[section] || section || ""}`.trim();
+}
+
+let lastFrame = null;
+function rotate(now) {
+  const dt = lastFrame === null ? 0 : Math.min(0.1, (now - lastFrame) / 1000);
+  lastFrame = now;
+  for (const s of ui.spinners) {
+    if (!s.speed) continue;
+    s.angle = (s.angle + s.speed * dt) % 360;
+    s.el.setAttribute("transform", `rotate(${s.angle.toFixed(2)})`);
+  }
+  if (ui.animating) requestAnimationFrame(rotate);
+}
+
+function showResult(data) {
+  document.body.classList.remove("running");
+  const verdict = data.verdict || "CANNOT ASSESS";
+  const box = $("result");
+  box.className = "panel show " + (verdict === "PASSED" ? "passed" : verdict === "FAILED" ? "failed" : "");
+  const text = {PASSED: "Well done — everything required for this stage is correct.",
+                FAILED: "Something is not right yet — see the details on the platform.",
+                "CANNOT ASSESS": "We could not check the assembly from these photos."}[verdict] || "";
+  box.innerHTML = `<div class="verdict">${verdict}</div>`;
+  if (verdict === "PASSED") {
+    const stamp = box.querySelector(".verdict");
+    stamp.classList.add("stamp");
+    if (ui.live && !REDUCED) {               // celebration only when watched live
+      stamp.classList.add("animate");
+      box.classList.add("thud");
+      viewer.celebrate();
+    }
+  }
+  // Stage name (from the stage definition); with several stages, each one's verdict.
+  const named = (ui.assemblies || []).filter(a => a.name);
+  if (named.length) {
+    const stage = document.createElement("p");
+    stage.className = "stage-name";
+    stage.textContent = named.length === 1 ? named[0].name
+      : named.map(a => `${a.name}: ${a.verdict}`).join(" · ");
+    box.appendChild(stage);
+  }
+  const reasons = (ui.assemblies || []).filter(a => a.verdict !== "PASSED").flatMap(a => a.reasons || []);
+  const message = document.createElement("p");
+  message.textContent = data.message ||
+    (verdict === "FAILED" && reasons.length ? "Something is not right yet — here is what to fix:" : text);
+  box.appendChild(message);
+  if (verdict === "CANNOT ASSESS") {
+    const tip = assessTip(data, reasons);
+    if (tip) {
+      const p = document.createElement("p");
+      p.className = "tip";
+      p.innerHTML = "<b>Tip:</b> ";
+      p.appendChild(document.createTextNode(tip));
+      box.appendChild(p);
+    }
+  }
+  if (reasons.length) {
+    const list = document.createElement("ul");
+    for (const reason of reasons.slice(0, 6)) {
+      const li = document.createElement("li");
+      li.textContent = friendlyReason(reason);
+      list.appendChild(li);
+    }
+    box.appendChild(list);
+  }
+  // A failed count may come from a part whose type was changed in 3D: say which
+  // one, so the student can check the real part or retake clearer photos.
+  if (verdict === "FAILED") {
+    for (const note of ui.switchedNotes || []) {
+      const p = document.createElement("p");
+      p.className = "tip";
+      p.innerHTML = "<b>Check:</b> ";
+      p.appendChild(document.createTextNode(
+        `one part was labelled ${note.from.toLowerCase()} in the photos, but in 3D it measured as a ` +
+        `${note.to.toLowerCase()}. If it really is a ${note.from.toLowerCase()}, take the photos ` +
+        `from the side so its length is clearly visible.`));
+      box.appendChild(p);
+    }
+  }
+  if (data.seconds) {
+    const time = document.createElement("p");
+    time.className = "muted";
+    time.textContent = `Analysis time: ${data.seconds} s`;
+    box.appendChild(time);
+  }
+  for (const li of $("steps").children) li.classList.remove("active");
+  $("explain").textContent = "";
+  stopFacts();
+  // Watched live: bring the result into view (with the 3D model above it on a
+  // computer screen) — but not if the student has just scrolled on their own.
+  if (ui.live && performance.now() - userMoved > 4000)
+    setTimeout(() => scrollTo({top: document.documentElement.scrollHeight,
+                                behavior: REDUCED ? "auto" : "smooth"}), 100);
+}
+
+// Last time the student scrolled or used the keyboard (for the auto-scroll above).
+let userMoved = -Infinity;
+for (const type of ["wheel", "touchmove", "keydown"])
+  addEventListener(type, () => { userMoved = performance.now(); }, {passive: true});
+
+// What the student can do when the assembly could not be assessed.
+function assessTip(data, reasons) {
+  const allUncertain = (ui.assemblies || []).flatMap(a => a.uncertain || []);
+  if ((ui.accepted !== undefined && ui.accepted < 2) || reasons.some(r => /3D analysis|AprilTag/i.test(r)))
+    return "Take at least 2 photos where the whole square marker on the base is visible and sharp.";
+  if (data.error) return "Something went wrong during the analysis. Please submit your photos again.";
+  if (allUncertain.length)
+    return "Some parts could not be seen clearly. Take photos from more sides, so that every gear is visible.";
+  return "";
+}
+
+// ---------------------------------------------------------------- facts
+// Shown during the analysis (the longest stages are 10+ seconds with no change on screen).
+const FACTS = [
+  "Two gears that mesh always turn in opposite directions.",
+  "When a small gear drives a big one, the big gear turns slower but with more force.",
+  "Your gearbox repeats the same step several times — each step slows the motor down again.",
+  "The square marker on the base is an AprilTag. Robots and drones use tags like it to find their position.",
+  "From the marker, the computer works out exactly where your phone was for every photo.",
+  "Gears only mesh when the distance between their axles is just right — here about 15 mm.",
+  "The neural network learned to recognise the parts from example photos, just like you learn from examples.",
+  "Seeing the same part from several photos lets the computer place it in 3D, like your two eyes do.",
+];
+let factTimer = null;
+function startFacts() {
+  stopFacts();
+  let index = Math.floor(Math.random() * FACTS.length);
+  $("fact-text").textContent = FACTS[index];
+  $("fact").classList.remove("hidden");
+  factTimer = setInterval(() => {
+    index = (index + 1) % FACTS.length;
+    $("fact-text").classList.add("out");
+    setTimeout(() => { $("fact-text").textContent = FACTS[index]; $("fact-text").classList.remove("out"); }, 400);
+  }, 7000);
+}
+function stopFacts() {
+  clearInterval(factTimer);
+  factTimer = null;
+  $("fact").classList.add("hidden");
+}
+
+// ---------------------------------------------------------------- photo viewer
+// Full-size photo (the 1280 px thumbnail) with part outlines and names,
+// the marker outline and, for photos that were not used, the reason.
+const lightbox = (() => {
+  let current = null, outlines = true, swipeX = null;
+
+  function names() { return Object.keys(ui ? ui.photos : {}); }
+
+  function open(name) {
+    if (!ui || !ui.photos[name] || !ui.photos[name].image.thumb) return;
+    current = name;
+    render();
+    $("lightbox").classList.remove("hidden");
+    document.body.style.overflow = "hidden";
+    $("lb-close").focus();
+  }
+
+  function close() {
+    if (current === null) return;
+    const card = ui && ui.photos[current] && ui.photos[current].card;
+    current = null;
+    $("lightbox").classList.add("hidden");
+    document.body.style.overflow = "";
+    if (card) card.focus();
+  }
+
+  function step(delta) {
+    const list = names();
+    if (current === null || list.length < 2) return;
+    current = list[(list.indexOf(current) + delta + list.length) % list.length];
+    render();
+  }
+
+  function refresh() { if (current !== null) render(); }
+
+  function render() {
+    const {image, detections} = ui.photos[current];
+    const width = image.width || image.thumb.width, height = image.height || image.thumb.height;
+    const list = names();
+    $("lb-title").textContent = `${current}  (${list.indexOf(current) + 1} / ${list.length})`;
+    $("lb-img").src = `${BASE}/${RUN}/${image.thumb.file}`;
+    $("lb-img").alt = current;
+    $("lb-prev").hidden = $("lb-next").hidden = list.length < 2;
+
+    const svg = $("lb-svg");
+    svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+    svg.setAttribute("preserveAspectRatio", "none");
+    svg.innerHTML = "";
+    if (image.tag_corners)
+      svg.appendChild(svgEl("polygon", {points: image.tag_corners.map(p => p.join(",")).join(" "), class: "tag"}));
+    const size = Math.max(width, height) / 50;
+    const shown = (detections || []).filter(det => det.polygon && det.polygon.length >= 3);
+    for (const det of shown) {
+      svg.appendChild(svgEl("polygon", {points: det.polygon.map(p => p.join(",")).join(" "), class: "mask",
+                                         fill: color(det.class), stroke: color(det.class)}));
+    }
+    // Names on top of all outlines. Each label tries above / below / on its part,
+    // then moves step by step until it overlaps no other label; a moved label
+    // gets a thin line to its part.
+    const placed = [];
+    const overlaps = r => placed.some(q => r.x0 < q.x1 && r.x1 > q.x0 && r.y0 < q.y1 && r.y1 > q.y0);
+    const labels = shown.map(det => {
+      const xs = det.polygon.map(p => p[0]), ys = det.polygon.map(p => p[1]);
+      const box = det.bbox && det.bbox.length === 4 ? det.bbox
+        : [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+      const switched = (ui.switched || {})[det.id];
+      return {det, box, text: switched ? `${switched.from} → ${switched.to} (3D)`
+                                       : CLASS_LABELS[det.class] || det.class};
+    }).sort((a, b) => a.box[1] - b.box[1]);
+    for (const item of labels) {
+      const [bx0, by0, bx1, by1] = item.box;
+      const cx = (bx0 + bx1) / 2, half = item.text.length * size * 0.3 + size * 0.2;
+      const rect = y => ({x0: cx - half, x1: cx + half, y0: y - size * 0.9, y1: y + size * 0.2});
+      const candidates = [by0 - size * 0.35, by1 + size, (by0 + by1) / 2 + size * 0.35];
+      let y = candidates.find(c => !overlaps(rect(c)));
+      for (let k = 1; y === undefined && k < 40; k++) {
+        for (const c of [by0 - size * 0.35 - k * size * 1.1, by1 + size + k * size * 1.1]) {
+          if (c > size && c < height && !overlaps(rect(c))) { y = c; break; }
+        }
+      }
+      if (y === undefined) y = candidates[0];
+      y = Math.min(height - size * 0.2, Math.max(size, y));
+      placed.push(rect(y));
+      if (y < by0 - size * 1.5 || y > by1 + size * 2.2) {
+        svg.appendChild(svgEl("line", {x1: cx, y1: y < by0 ? y + size * 0.2 : y - size * 0.9,
+                                       x2: cx, y2: y < by0 ? by0 : by1,
+                                       stroke: "rgba(255,255,255,.7)", "stroke-width": size / 10}));
+      }
+      const label = svgEl("text", {x: cx, y, "font-size": size, "stroke-width": size / 5});
+      label.textContent = item.text;
+      svg.appendChild(label);
+    }
+    $("lb-stage").classList.toggle("no-outlines", !outlines);
+    $("lb-outlines").textContent = outlines ? "Hide outlines" : "Show outlines";
+
+    const info = $("lb-info");
+    if (image.status !== "ACCEPTED") {
+      info.className = "lb-info bad";
+      info.textContent = `Not used: ${photoHint(image.reasons || [])}`;
+    } else {
+      info.className = "lb-info";
+      const n = (detections || []).length;
+      info.textContent = detections ? `${n} part${n === 1 ? "" : "s"} found in this photo.`
+                                    : "Looking for parts…";
+    }
+  }
+
+  $("lb-close").addEventListener("click", close);
+  $("lb-prev").addEventListener("click", () => step(-1));
+  $("lb-next").addEventListener("click", () => step(1));
+  $("lb-outlines").addEventListener("click", () => { outlines = !outlines; render(); });
+  $("lightbox").addEventListener("click", e => { if (e.target.id === "lightbox") close(); });
+  document.addEventListener("keydown", e => {
+    if (current === null) return;
+    if (e.key === "Escape") close();
+    else if (e.key === "ArrowLeft") step(-1);
+    else if (e.key === "ArrowRight") step(1);
+  });
+  // Swipe left/right on the photo (phones).
+  $("lb-stage").addEventListener("pointerdown", e => { swipeX = e.clientX; });
+  $("lb-stage").addEventListener("pointerup", e => {
+    if (swipeX !== null && Math.abs(e.clientX - swipeX) > 50) step(e.clientX < swipeX ? 1 : -1);
+    swipeX = null;
+  });
+
+  return {open, close, refresh};
+})();
+
+// ---------------------------------------------------------------- 3D view
+// Plain WebGL (no libraries): part STL models in their T_world_part_mm poses
+// from the fuse stage (mm, world frame: Z up, tag at the origin),
+// plus the base, the tag and the shafts. Gears turn around their own Z axis
+// at the speed from drive_train.
+const viewer = (() => {
+  // Default colors (as in view_assembly.py) when the photo color is unknown.
+  const DEFAULT_COLORS = {engine: "#bfc0c7", driving_gear: "#f2f2f2", gear_big: "#e6801a",
+                          short_spacer: "#2a2a2a", long_spacer: "#4d4d4d"};
+  const STEEL = [0.72, 0.74, 0.78], WOOD = [0.86, 0.76, 0.58];
+  const TAG_MM = 24;
+
+  let gl = null, program = null, failed = false;
+  let objects = [], parts = new Map(), active = false, running = false;
+  let camera = null, lastTime = null, startTime = 0, lastInput = -1e9;
+  let highlighted = new Set(), bad = new Set(), refAxis = [0, 0, 1];
+  let party = null;                          // PASSED celebration: {start, yaw0}
+  const geometryCache = new Map();
+
+  // --- 4×4 matrices (column-major, as WebGL)
+  const identity = () => new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]);
+  function multiply(a, b) {
+    const o = new Float32Array(16);
+    for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+      let s = 0;
+      for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+      o[c * 4 + r] = s;
+    }
+    return o;
+  }
+  function perspective(fovy, aspect, near, far) {
+    const f = 1 / Math.tan(fovy / 2), nf = 1 / (near - far);
+    return new Float32Array([f / aspect,0,0,0, 0,f,0,0, 0,0,(far + near) * nf,-1, 0,0,2 * far * near * nf,0]);
+  }
+  function lookAt(eye, target, up) {
+    const z = norm([eye[0] - target[0], eye[1] - target[1], eye[2] - target[2]]);
+    const x = norm(cross(up, z)), y = cross(z, x);
+    return new Float32Array([x[0],y[0],z[0],0, x[1],y[1],z[1],0, x[2],y[2],z[2],0,
+                             -dot(x, eye), -dot(y, eye), -dot(z, eye), 1]);
+  }
+  function fromRows(T) {                       // [[...4]×4] row-major -> column-major
+    const o = new Float32Array(16);
+    for (let r = 0; r < 4; r++) for (let c = 0; c < 4; c++) o[c * 4 + r] = T[r][c];
+    return o;
+  }
+  function rotationZ(angle) {
+    const c = Math.cos(angle), s = Math.sin(angle), m = identity();
+    m[0] = c; m[1] = s; m[4] = -s; m[5] = c;
+    return m;
+  }
+  function translation(x, y, z) { const m = identity(); m[12] = x; m[13] = y; m[14] = z; return m; }
+  // Matrix that maps the unit cylinder/box onto the given axes.
+  function basis(origin, ax, ay, az) {
+    return new Float32Array([...ax, 0, ...ay, 0, ...az, 0, ...origin, 1]);
+  }
+  function hexColor(hex, lift) {
+    const v = parseInt((hex || "#888888").slice(1), 16);
+    let c = [(v >> 16 & 255) / 255, (v >> 8 & 255) / 255, (v & 255) / 255];
+    // Photo colors are often dark (shadow, exposure) — brighten so the
+    // largest channel is 0.78, keeping the hue.
+    const top = Math.max(...c);
+    if (lift && top > 0.02 && top < 0.78) c = c.map(x => Math.min(1, x * 0.78 / top));
+    return c;
+  }
+
+  // --- WebGL
+  const VERTEX = `
+    attribute vec3 aPos; attribute vec3 aNormal;
+    uniform mat4 uModel; uniform mat4 uViewProj;
+    varying vec3 vNormal; varying vec3 vWorld;
+    void main() {
+      vec4 w = uModel * vec4(aPos, 1.0);
+      vWorld = w.xyz;
+      vNormal = (uModel * vec4(aNormal, 0.0)).xyz;
+      gl_Position = uViewProj * w;
+    }`;
+  const FRAGMENT = `
+    precision mediump float;
+    uniform vec3 uColor; uniform vec3 uEye; uniform vec3 uGlow; uniform float uAlpha;
+    varying vec3 vNormal; varying vec3 vWorld;
+    void main() {
+      vec3 n = normalize(vNormal);
+      vec3 v = normalize(uEye - vWorld);
+      if (dot(n, v) < 0.0) n = -n;              // STL face orientation is not reliable
+      vec3 l1 = normalize(vec3(0.45, -0.35, 1.0));
+      vec3 l2 = normalize(vec3(-0.6, 0.7, 0.35));
+      float d = max(dot(n, l1), 0.0) * 0.72 + max(dot(n, l2), 0.0) * 0.28;
+      float s = pow(max(dot(n, normalize(l1 + v)), 0.0), 48.0) * 0.35;
+      float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.22;
+      vec3 c = uColor * (0.30 + d) + vec3(s) + rim * vec3(0.55, 0.7, 1.0) + uGlow;
+      gl_FragColor = vec4(c, uAlpha);
+    }`;
+
+  function setup() {
+    if (gl || failed) return !!gl;
+    try {
+      const canvas = $("assembly3d");
+      gl = canvas.getContext("webgl", {antialias: true, alpha: true}) ||
+           canvas.getContext("experimental-webgl");
+      if (!gl) throw new Error("no WebGL");
+      const shader = (type, source) => {
+        const s = gl.createShader(type);
+        gl.shaderSource(s, source);
+        gl.compileShader(s);
+        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+        return s;
+      };
+      program = gl.createProgram();
+      gl.attachShader(program, shader(gl.VERTEX_SHADER, VERTEX));
+      gl.attachShader(program, shader(gl.FRAGMENT_SHADER, FRAGMENT));
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+      program.loc = {};
+      for (const name of ["uModel", "uViewProj", "uColor", "uEye", "uGlow", "uAlpha"])
+        program.loc[name] = gl.getUniformLocation(program, name);
+      program.aPos = gl.getAttribLocation(program, "aPos");
+      program.aNormal = gl.getAttribLocation(program, "aNormal");
+      bindControls(canvas);
+      return true;
+    } catch (error) {
+      console.warn("3D view disabled:", error);
+      failed = true;
+      gl = null;
+      return false;
+    }
+  }
+
+  // Triangles (flat positions, 9 numbers each) -> buffers with face normals.
+  function upload(positions) {
+    const normals = new Float32Array(positions.length);
+    for (let i = 0; i < positions.length; i += 9) {
+      const a = [positions[i + 3] - positions[i], positions[i + 4] - positions[i + 1], positions[i + 5] - positions[i + 2]];
+      const b = [positions[i + 6] - positions[i], positions[i + 7] - positions[i + 1], positions[i + 8] - positions[i + 2]];
+      const n = norm(cross(a, b));
+      for (let k = 0; k < 9; k += 3) normals.set(n, i + k);
+    }
+    const make = data => {
+      const buffer = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+      gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+      return buffer;
+    };
+    return {position: make(positions), normal: make(normals), count: positions.length / 3, positions};
+  }
+
+  function parseStl(buffer) {
+    const view = new DataView(buffer);
+    const count = view.getUint32(80, true);
+    if (84 + count * 50 !== buffer.byteLength) {         // ASCII STL
+      const numbers = new TextDecoder().decode(buffer).match(/vertex\s+\S+\s+\S+\s+\S+/g) || [];
+      return new Float32Array(numbers.flatMap(line => line.split(/\s+/).slice(1).map(Number)));
+    }
+    const positions = new Float32Array(count * 9);
+    for (let t = 0; t < count; t++)
+      for (let k = 0; k < 9; k++) positions[t * 9 + k] = view.getFloat32(84 + t * 50 + 12 + k * 4, true);
+    return positions;
+  }
+
+  function model(file) {
+    if (!geometryCache.has(file)) {
+      geometryCache.set(file, fetch(`${MODELS}/${file}`)
+        .then(r => { if (!r.ok) throw new Error(`${file}: HTTP ${r.status}`); return r.arrayBuffer(); })
+        .then(buffer => upload(parseStl(buffer))));
+    }
+    return geometryCache.get(file);
+  }
+
+  // Unit cylinder (r = 1, Z axis from 0 to 1) and unit box.
+  function primitive(kind) {
+    if (geometryCache.has(kind)) return geometryCache.get(kind);
+    const p = [];
+    const quad = (a, b, c, d) => p.push(...a, ...b, ...c, ...a, ...c, ...d);
+    if (kind === "cylinder") {
+      const n = 24;
+      for (let i = 0; i < n; i++) {
+        const a0 = 2 * Math.PI * i / n, a1 = 2 * Math.PI * (i + 1) / n;
+        const [x0, y0, x1, y1] = [Math.cos(a0), Math.sin(a0), Math.cos(a1), Math.sin(a1)];
+        quad([x0, y0, 0], [x1, y1, 0], [x1, y1, 1], [x0, y0, 1]);
+        p.push(0, 0, 1, x0, y0, 1, x1, y1, 1, 0, 0, 0, x1, y1, 0, x0, y0, 0);
+      }
+    } else {
+      const c = [[0,0,0],[1,0,0],[1,1,0],[0,1,0],[0,0,1],[1,0,1],[1,1,1],[0,1,1]];
+      for (const [a, b, cc, d] of [[0,3,2,1],[4,5,6,7],[0,1,5,4],[2,3,7,6],[1,2,6,5],[3,0,4,7]])
+        quad(c[a], c[b], c[cc], c[d]);
+    }
+    const geometry = Promise.resolve(upload(new Float32Array(p)));
+    geometryCache.set(kind, geometry);
+    return geometry;
+  }
+
+  function transformPoint(m, p) {
+    return [m[0] * p[0] + m[4] * p[1] + m[8] * p[2] + m[12],
+            m[1] * p[0] + m[5] * p[1] + m[9] * p[2] + m[13],
+            m[2] * p[0] + m[6] * p[1] + m[10] * p[2] + m[14]];
+  }
+
+  async function show(data) {
+    if (!setup()) return false;
+    clear();
+    const owner = ui;
+    try {
+      const list = (data.parts || []).filter(p => p.T_world_part_mm && p.model);
+      if (!list.length) return false;
+      const geometries = await Promise.all(list.map(p => model(p.model)));
+      const [cylinder, box] = await Promise.all([primitive("cylinder"), primitive("box")]);
+      if (ui !== owner) return true;
+
+      // Reference axis for rotation: the motor axis ("same as motor" direction).
+      const engine = list.find(p => p.class === "engine");
+      const axisOf = p => [p.T_world_part_mm[0][2], p.T_world_part_mm[1][2], p.T_world_part_mm[2][2]];
+      refAxis = engine ? axisOf(engine) : norm(list.reduce((s, p) => {
+        const a = axisOf(p), sign = dot(a, s) < 0 ? -1 : 1;
+        return [s[0] + sign * a[0], s[1] + sign * a[1], s[2] + sign * a[2]];
+      }, [0, 0, 0]));
+
+      // Extent of the parts (posed vertices) — for the base and the camera.
+      const lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+      list.forEach((p, i) => {
+        const m = fromRows(p.T_world_part_mm), pos = geometries[i].positions;
+        for (let k = 0; k < pos.length; k += 27) {         // every 3rd triangle is enough
+          const w = transformPoint(m, [pos[k], pos[k + 1], pos[k + 2]]);
+          for (let j = 0; j < 3; j++) { lo[j] = Math.min(lo[j], w[j]); hi[j] = Math.max(hi[j], w[j]); }
+        }
+      });
+
+      list.forEach((p, i) => {
+        const object = {id: p.id, kind: p.class, geometry: geometries[i], base: fromRows(p.T_world_part_mm),
+                        color: hexColor(p.color || DEFAULT_COLORS[p.class], !!p.color),
+                        angle: 0, rate: 0, delay: 0.25 + i * 0.12, glow: 0};
+        objects.push(object);
+        parts.set(p.id, object);
+      });
+      for (const rod of data.rods || []) {
+        const axis = [rod.to[0] - rod.from[0], rod.to[1] - rod.from[1], rod.to[2] - rod.from[2]];
+        const r = rod.diameter / 2, z = norm(axis);
+        const x = norm(cross(Math.abs(z[2]) < 0.9 ? [0, 0, 1] : [1, 0, 0], z)), y = cross(z, x);
+        objects.push({kind: "rod", geometry: cylinder, color: STEEL, angle: 0, rate: 0, glow: 0,
+                      delay: 0.25 + list.length * 0.12, base: basis(rod.from, x.map(v => v * r), y.map(v => v * r), axis)});
+      }
+      // Base under the parts and the tag (as view_assembly) + tag with a white border.
+      const bx0 = Math.min(lo[0], -TAG_MM) - 15, by0 = Math.min(lo[1], -TAG_MM) - 15;
+      const bx1 = Math.max(hi[0], TAG_MM) + 15, by1 = Math.max(hi[1], TAG_MM) + 15;
+      const flat = (x0, y0, x1, y1, z0, z1, color) => objects.push({
+        kind: "board", geometry: box, color, angle: 0, rate: 0, glow: 0, delay: -1,
+        base: basis([x0, y0, z0], [x1 - x0, 0, 0], [0, y1 - y0, 0], [0, 0, z1 - z0])});
+      flat(bx0, by0, bx1, by1, -4, 0, WOOD);
+      flat(-TAG_MM * 0.625, -TAG_MM * 0.625, TAG_MM * 0.625, TAG_MM * 0.625, 0, 0.05, [0.96, 0.96, 0.96]);
+      flat(-TAG_MM / 2, -TAG_MM / 2, TAG_MM / 2, TAG_MM / 2, 0.05, 0.1, [0.06, 0.06, 0.06]);
+
+      // Camera: aimed at the parts' center, at an angle to the shafts, from above.
+      const center = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2];
+      const radius = Math.max(20, Math.hypot(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]) / 2);
+      camera = {target: center, distance: radius * 3.6, min: radius * 1.4, max: radius * 7,
+                yaw: Math.atan2(refAxis[1], refAxis[0]) + 0.95, pitch: 0.72};
+      if (ui.drive) setDrive(ui.drive, ui.badMeshes || []);
+
+      $("assembly3d").classList.remove("hidden");
+      $("hint3d").classList.remove("hidden");
+      active = true;
+      startTime = performance.now();
+      lastTime = null;
+      if (!running) { running = true; requestAnimationFrame(frame); }
+      return true;
+    } catch (error) {
+      console.warn("3D view unavailable:", error);
+      clear();
+      return false;
+    }
+  }
+
+  function setDrive(drive, badMeshes) {
+    for (const object of parts.values()) {
+      const d = drive[object.id];
+      if (!d || !d.driven || REDUCED) { object.rate = 0; continue; }
+      const direction = /opposite/i.test(d.direction || "") ? -1 : 1;
+      const axis = [object.base[8], object.base[9], object.base[10]];
+      // Angular speed around the reference axis, projected onto the part's Z axis.
+      object.rate = 2 * Math.PI * MOTOR_TURNS_PER_S * (d.speed_vs_motor || 0) * direction * dot(refAxis, axis);
+    }
+    bad = new Set((badMeshes || []).flatMap(m => [m.a, m.b]));
+  }
+
+  function highlight(ids) { highlighted = new Set(ids); }
+
+  // PASSED: one full camera turn while the gears speed up and slow down again
+  // (true ratios kept), with a soft green glow. Starts after the fly-in;
+  // requested early (model still loading) it waits for the model.
+  function celebrate() { if (!REDUCED) party = {start: null, yaw0: 0}; }
+
+  function clear() {
+    active = false;
+    party = null;
+    objects = [];
+    parts = new Map();
+    highlighted = new Set();
+    bad = new Set();
+    $("assembly3d").classList.add("hidden");
+    $("hint3d").classList.add("hidden");
+  }
+
+  function bindControls(canvas) {
+    let drag = null;
+    canvas.addEventListener("pointerdown", e => {
+      drag = {x: e.clientX, y: e.clientY};
+      canvas.setPointerCapture(e.pointerId);
+      lastInput = performance.now();
+    });
+    canvas.addEventListener("pointermove", e => {
+      if (!drag || !camera) return;
+      camera.yaw -= (e.clientX - drag.x) * 0.01;
+      camera.pitch = Math.min(1.45, Math.max(0.05, camera.pitch + (e.clientY - drag.y) * 0.01));
+      drag = {x: e.clientX, y: e.clientY};
+      lastInput = performance.now();
+    });
+    const end = () => { drag = null; };
+    canvas.addEventListener("pointerup", end);
+    canvas.addEventListener("pointercancel", end);
+    canvas.addEventListener("wheel", e => {
+      if (!camera) return;
+      e.preventDefault();
+      camera.distance = Math.min(camera.max, Math.max(camera.min, camera.distance * Math.exp(e.deltaY * 0.001)));
+      lastInput = performance.now();
+    }, {passive: false});
+  }
+
+  const ease = t => 1 - Math.pow(1 - Math.min(1, Math.max(0, t)), 3);
+
+  function frame(now) {
+    if (!active) { running = false; return; }
+    requestAnimationFrame(frame);
+    const dt = lastTime === null ? 0 : Math.min(0.1, (now - lastTime) / 1000);
+    lastTime = now;
+    const t = (now - startTime) / 1000;
+    const canvas = gl.canvas;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const width = Math.round(canvas.clientWidth * dpr), height = Math.round(canvas.clientHeight * dpr);
+    if (!width || !height) return;
+    if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
+
+    // Slow auto-rotation while the student is idle (4 s after the last input).
+    if (!REDUCED && now - lastInput > 4000) camera.yaw += dt * 0.18;
+    let boost = 1, cheer = 0;
+    if (party) {
+      const flyInEnd = objects.reduce((m, o) => Math.max(m, o.delay + 0.8), 0);
+      if (party.start === null && t >= flyInEnd + 0.3) party = {start: t, yaw0: camera.yaw};
+      if (party.start !== null) {
+        const p = (t - party.start) / 3;
+        if (p >= 1) party = null;
+        else {
+          const envelope = Math.sin(Math.PI * p);              // 0 -> 1 -> 0
+          const turn = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
+          camera.yaw = party.yaw0 + 2 * Math.PI * turn;
+          boost = 1 + 7 * envelope;
+          cheer = envelope;
+        }
+      }
+    }
+    const c = camera, cp = Math.cos(c.pitch);
+    const eye = [c.target[0] + c.distance * cp * Math.cos(c.yaw), c.target[1] + c.distance * cp * Math.sin(c.yaw),
+                 c.target[2] + c.distance * Math.sin(c.pitch)];
+    const viewProj = multiply(perspective(0.7, width / height, c.distance * 0.05, c.distance * 6),
+                              lookAt(eye, c.target, [0, 0, 1]));
+
+    gl.viewport(0, 0, width, height);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.enable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.useProgram(program);
+    gl.uniformMatrix4fv(program.loc.uViewProj, false, viewProj);
+    gl.uniform3fv(program.loc.uEye, eye);
+
+    const pulse = 0.5 + 0.5 * Math.sin(t * 5);
+    for (const o of objects) {
+      // Parts drop in from above (one by one), then turn around their own axis.
+      const k = REDUCED || o.delay < 0 ? 1 : ease((t - o.delay) / 0.8);
+      if (k <= 0) continue;
+      o.angle += o.rate * boost * dt;
+      let m = o.base;
+      if (o.angle) m = multiply(m, rotationZ(o.angle));
+      if (k < 1) m = multiply(translation(0, 0, (1 - k) * 60), m);
+      let glow = o.id ? [0.02 * cheer, 0.16 * cheer, 0.06 * cheer] : [0, 0, 0];
+      if (bad.has(o.id)) glow = [0.45 * pulse, 0.02, 0.02];
+      if (highlighted.has(o.id)) glow = [0.18, 0.28, 0.5];
+      gl.uniformMatrix4fv(program.loc.uModel, false, m);
+      gl.uniform3fv(program.loc.uColor, o.color);
+      gl.uniform3fv(program.loc.uGlow, glow);
+      gl.uniform1f(program.loc.uAlpha, Math.min(1, k * 1.5));
+      gl.bindBuffer(gl.ARRAY_BUFFER, o.geometry.position);
+      gl.enableVertexAttribArray(program.aPos);
+      gl.vertexAttribPointer(program.aPos, 3, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, o.geometry.normal);
+      gl.enableVertexAttribArray(program.aNormal);
+      gl.vertexAttribPointer(program.aNormal, 3, gl.FLOAT, false, 0, 0);
+      gl.drawArrays(gl.TRIANGLES, 0, o.geometry.count);
+    }
+  }
+
+  return {show, setDrive, highlight, clear, celebrate};
+})();
+
+// ---------------------------------------------------------------- start
+if (!RUN) {
+  resetUi();
+  $("status").textContent = "Missing submission id in the link (?run=…).";
+  document.body.classList.remove("running");
+} else {
+  poll();
+}
+</script>
+</body>
+</html>

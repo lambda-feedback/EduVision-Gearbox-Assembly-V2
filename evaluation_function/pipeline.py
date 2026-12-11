@@ -444,9 +444,10 @@ def _load_modules():
 
     import detect_parts
 
-    from . import accel
+    from . import accel, progress
     accelerated = accel.apply(estimate_part_poses, fuse_views)
     accel.apply_detect(detect_parts)
+    progress.count_predictions(detect_parts)
     _install_output_filters(config)
     _apply_cpu_limit(effective_cpus())
     _keep_torch_threads()
@@ -522,7 +523,7 @@ def _reset_work_dir():
         folder.mkdir(parents=True)
 
 
-def run(images, stage_paths, finish=None, outputs=None):
+def run(images, stage_paths, finish=None, outputs=None, progress_store=None):
     """
     images: [(nazwa pliku, bajty)], stage_paths: pliki YAML etapów.
     Wynik: słownik z raportami etapów (None, gdy etap nie powstał):
@@ -534,7 +535,10 @@ def run(images, stage_paths, finish=None, outputs=None):
     outputs: {tryb ("3d"/"notag"): rodzaje obrazów feedbacku, np.
     ["3d", "top_view"]} — tworzone są tylko potrzebne obrazy diagnostyczne;
     None — wszystkie (jak w aplikacji).
+    progress_store: magazyn postępu na żywo (progress.py); None — z
+    EDUVISION_PROGRESS_DIR, a bez niej postęp wyłączony.
     """
+    from . import progress
     with _LOCK:
         modules = _load_modules()
         config, rp = modules["config"], modules["run_pipeline"]
@@ -547,6 +551,7 @@ def run(images, stage_paths, finish=None, outputs=None):
         _set_outputs(outputs, mode)
         saved_argv = sys.argv
         started = time.time()
+        reporter = progress.start(images, INPUT_DIR, config, progress_store)
         with _captured_stdout() as log:
             try:
                 plan = [s for s in rp.STEPS if s[0] != "view"]
@@ -555,9 +560,13 @@ def run(images, stage_paths, finish=None, outputs=None):
                     if module == "check_assembly":
                         args = stage_args
                     step_start = time.time()
+                    if reporter:
+                        reporter.step_started(key)
                     ok = rp.run_step(key, module, args, OUTPUT_DIR)
-                    steps.append((key, ok, round(time.time() - step_start,
-                                                 1)))
+                    seconds = round(time.time() - step_start, 1)
+                    steps.append((key, ok, seconds))
+                    if reporter:
+                        reporter.step_finished(key, ok, seconds)
                     if not ok:
                         failed = failed or key
                         if key in _SOFT_STEPS:
@@ -572,6 +581,8 @@ def run(images, stage_paths, finish=None, outputs=None):
                         plan = list(rp.NO_TAG_STEPS)
             finally:
                 sys.argv = saved_argv
+                if reporter:
+                    reporter.close(failed)
 
         result = {
             "mode": mode,

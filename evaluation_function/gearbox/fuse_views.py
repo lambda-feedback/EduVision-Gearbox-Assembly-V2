@@ -72,6 +72,9 @@ from config import (
     SHAFT_LEVEL_START_MAX_DEG,
     SHAFT_LEVEL_MAX_COST_RATIO,
     SHAFT_CLASS_SWITCH_RATIO,
+    SHAFT_CLASS_YOLO_MIN_VIEWS,
+    SHAFT_CLASS_YOLO_MIN_CONF,
+    SHAFT_CLASS_SWITCH_RATIO_YOLO_AGREES,
     GEAR_SECTIONS,
     PARALLEL_WORKERS,
     CPU_COUNT,
@@ -953,13 +956,28 @@ def apply_shaft_alignment(parts, context, pool):
     return shafts
 
 
+def yolo_agrees_on_class(part):
+    """
+    Czy YOLO we wszystkich widokach części (co najmniej
+    SHAFT_CLASS_YOLO_MIN_VIEWS) widzi jej obecną klasę z pewnością co
+    najmniej SHAFT_CLASS_YOLO_MIN_CONF.
+    """
+    obs = part.get("_obs") or []
+    return (len(obs) >= SHAFT_CLASS_YOLO_MIN_VIEWS
+            and all(o["class_id"] == part["class_id"] for o in obs)
+            and min(o["confidence"] for o in obs)
+            >= SHAFT_CLASS_YOLO_MIN_CONF)
+
+
 def recheck_class_on_shaft(part, context):
     """
     Klasa z grupy mylonej przez model (np. krótki/długi spacer) na
     przyjętym wałku: każdy model CAD z grupy dopasowany wzdłuż osi wałka
     (oś i położenie w poprzek są już pewne, zostaje przesunięcie wzdłuż).
     Zmiana klasy, gdy obecna pasuje wyraźnie gorzej
-    (SHAFT_CLASS_SWITCH_RATIO).
+    (SHAFT_CLASS_SWITCH_RATIO), a gdy YOLO zgodnie i pewnie widzi obecną
+    klasę we wszystkich widokach — dopiero przy dużo większej przewadze
+    (SHAFT_CLASS_SWITCH_RATIO_YOLO_AGREES).
     """
     group = class_group(part["class_id"])
     if len(group) < 2:
@@ -980,9 +998,12 @@ def recheck_class_on_shaft(part, context):
     costs = {CLASS_NAMES[c]: round(f[0][0], 4) for c, f in fits.items()}
     best = min(fits, key=lambda c: fits[c][0][0])
     current = fits[part["class_id"]][0][0]
-    part["class_shaft_check"] = {"cad_fit_cost": costs}
-    if (best == part["class_id"]
-            or current < fits[best][0][0] * SHAFT_CLASS_SWITCH_RATIO):
+    agrees = yolo_agrees_on_class(part)
+    ratio = (SHAFT_CLASS_SWITCH_RATIO_YOLO_AGREES if agrees
+             else SHAFT_CLASS_SWITCH_RATIO)
+    part["class_shaft_check"] = {"cad_fit_cost": costs,
+                                 "yolo_agrees": agrees}
+    if best == part["class_id"] or current < fits[best][0][0] * ratio:
         return
 
     (total, ious, below), new_center, problem = fits[best]

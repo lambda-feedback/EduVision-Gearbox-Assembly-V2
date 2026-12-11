@@ -161,6 +161,14 @@ SHAFT_LEVEL_MAX_COST_RATIO = 1.05
 # gdy koszt obecnej jest co najmniej tyle razy wyższy (długość spacera
 # na wałku jest dobrze określona, a model YOLO myli 5 i 8 mm).
 SHAFT_CLASS_SWITCH_RATIO = 1.3
+# Gdy YOLO we wszystkich (co najmniej SHAFT_CLASS_YOLO_MIN_VIEWS) widokach
+# zgodnie widzi obecną klasę z pewnością co najmniej
+# SHAFT_CLASS_YOLO_MIN_CONF, zmiana wymaga wyraźniejszej przewagi CAD
+# (SHAFT_CLASS_SWITCH_RATIO_YOLO_AGREES) — małe różnice kosztu bywają
+# szumem dopasowania, a zgodne widoki są mocnym dowodem.
+SHAFT_CLASS_YOLO_MIN_VIEWS = 3
+SHAFT_CLASS_YOLO_MIN_CONF = 0.8
+SHAFT_CLASS_SWITCH_RATIO_YOLO_AGREES = 1.6
 
 # Etap 8 — kontrola montażu
 ASSEMBLIES_DIR = PROJECT_DIR / "assemblies"

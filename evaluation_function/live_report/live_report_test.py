@@ -175,8 +175,12 @@ class TestLocalMode(unittest.TestCase):
                                          local_dir=self.folder,
                                          port=TEST_PORT), url)
         body, headers = self.get(url)
-        self.assertIn(b"class LiveReport", body)
+        self.assertIn(b"GearBox analysis", body)     # strona z report/
         self.assertIn("no-store", headers["Cache-Control"])
+        # Modele części do widoku 3D obok strony.
+        body, _ = self.get(url.split("report.html")[0]
+                           + "models/engine.stl")
+        self.assertGreater(len(body), 1000)
         body, _ = self.get(live.url("x/y.json"))
         self.assertEqual(json.loads(body), [1, 2])
         body, _ = self.get(f"http://127.0.0.1:{self.port}/__list__?prefix="
@@ -292,8 +296,14 @@ class TestS3Mode(unittest.TestCase):
         self.assertEqual(live.read_json("r.json"), {"a": 1})
         self.assertEqual(live.report_url(), f"{os.environ['S3_BUCKET_URI']}/"
                          f"eduvision/gearbox-live/report.html?hash={live.hash}")
-        # Raport aktualny -> bez ponownego wysyłania.
+        self.assertIn("eduvision/gearbox-live/models/engine.stl",
+                      FakeS3.objects)
+        # Raport aktualny (skróty w static.json) -> bez ponownego wysyłania
+        # i bez pobierania plików strony.
+        before = len(FakeS3.requests_seen)
         self.assertFalse(LiveReport.init(self.photos).report_updated)
+        keys = [key for _, key, _ in FakeS3.requests_seen[before:]]
+        self.assertNotIn("eduvision/gearbox-live/report.html", keys)
 
     def test_reset_deletes_everything(self):
         live = LiveReport.init(self.photos)
