@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-store">
+<title>EduVision · live report</title>
+<!--
+  Raport analizy (LiveReport). Jedna strona dla wszystkich zestawów zdjęć:
+  zestaw wybiera parametr ?hash=<hash> (link daje report_url() w Pythonie).
+
+  Strona składa się z dwóch części:
+    1. <script id="live-report-lib">  klasa LiveReport — mini biblioteka do
+       pobierania danych zestawu (odpowiednik live_report.py). Sama niczego
+       nie odświeża.
+    2. <script id="live-report-view"> przykładowy widok: pobiera dane raz po
+       otwarciu i po kliknięciu "Refresh". Do zastąpienia własnym widokiem
+       (np. z cyklicznym pobieraniem — przykład w README.md).
+
+  Parametry adresu:
+    hash    identyfikator zestawu zdjęć (wymagany)
+    server  tylko przy otwarciu z dysku (file://): adres mini serwera,
+            domyślnie http://127.0.0.1:8765/
+-->
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #ffffff; --text: #1d2330; --muted: #6b7385;
+    --line: #e3e6ec; --accent: #2f6fde; --ok: #1f9d55; --code: #f1f3f7;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151b; --card: #1b2029; --text: #e6e9ef; --muted: #8d95a7;
+      --line: #2a303c; --accent: #6b9cff; --ok: #3ccf7a; --code: #151922;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  .top {
+    position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap;
+    gap: 8px 16px; align-items: center; justify-content: space-between;
+    padding: 12px 24px; background: var(--card);
+    border-bottom: 1px solid var(--line);
+  }
+  .brand { font-weight: 650; font-size: 17px; }
+  .brand span { color: var(--muted); font-weight: 400; }
+  .meta { display: flex; align-items: center; gap: 10px; color: var(--muted);
+          font-size: 13px; }
+  .badge { padding: 2px 8px; border: 1px solid var(--line);
+           border-radius: 999px; }
+  button {
+    font: inherit; font-size: 13px; padding: 4px 12px; cursor: pointer;
+    color: var(--text); background: var(--card);
+    border: 1px solid var(--line); border-radius: 6px;
+  }
+  button:hover { border-color: var(--accent); }
+  main { max-width: 1200px; margin: 0 auto; padding: 20px 24px 40px; }
+  .card {
+    background: var(--card); border: 1px solid var(--line);
+    border-radius: 10px; overflow: hidden;
+  }
+  #status { padding: 16px 18px; margin-bottom: 18px; }
+  #status-message { font-size: 17px; font-weight: 550; }
+  .bar { height: 6px; margin-top: 10px; background: var(--line);
+         border-radius: 3px; overflow: hidden; }
+  .bar div { height: 100%; width: 0; background: var(--accent); }
+  #status.done .bar div { background: var(--ok); }
+  #status dl { display: grid; grid-template-columns: max-content 1fr;
+               gap: 2px 12px; margin: 10px 0 0; font-size: 13px; }
+  #status dt { color: var(--muted); }
+  #status dd { margin: 0; overflow-wrap: anywhere; }
+  .notice { padding: 12px 16px; border-radius: 8px; background: var(--card);
+            border: 1px dashed var(--line); color: var(--muted); }
+  .grid { display: grid; gap: 16px;
+          grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); }
+  .file .head {
+    display: flex; flex-wrap: wrap; justify-content: space-between;
+    gap: 4px 10px; padding: 9px 12px; font-size: 13px;
+  }
+  .file .name { font-weight: 600; overflow-wrap: anywhere; }
+  .file .info { color: var(--muted); white-space: nowrap; }
+  .file .body { border-top: 1px solid var(--line); }
+  .file img { display: block; width: 100%; max-height: 420px;
+              object-fit: contain; background: var(--code); }
+  .file pre {
+    margin: 0; padding: 10px 12px; max-height: 360px; overflow: auto;
+    background: var(--code); font: 12.5px/1.45 ui-monospace, Consolas, monospace;
+    white-space: pre-wrap; overflow-wrap: anywhere;
+  }
+  .file .link { display: block; padding: 14px 12px; }
+  .file.wide { grid-column: 1 / -1; }
+  a { color: var(--accent); }
+  footer { max-width: 1200px; margin: 0 auto; padding: 0 24px 30px;
+           color: var(--muted); font-size: 12.5px; }
+  code { font-family: ui-monospace, Consolas, monospace; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div class="top">
+  <div class="brand">EduVision <span>· analysis report</span></div>
+  <div class="meta">
+    <span id="mode" class="badge"></span>
+    <span id="loaded"></span>
+    <button id="refresh" type="button">Refresh</button>
+  </div>
+</div>
+<main>
+  <section id="status" class="card" hidden>
+    <div id="status-message"></div>
+    <div id="status-bar" class="bar" hidden><div></div></div>
+    <dl id="status-details" hidden></dl>
+  </section>
+  <p id="notice" class="notice" hidden></p>
+  <section id="files" class="grid"></section>
+</main>
+<footer>
+  Photo set <code id="hash"></code> ·
+  <a id="index-link" target="_blank" rel="noopener">index.json</a>
+</footer>
+
+<script id="live-report-lib">
+"use strict";
+/* =========================================================================
+   LiveReport — mini biblioteka: dane jednego zestawu zdjęć w przeglądarce.
+   Odpowiednik live_report.py (tam zapis, tu odczyt). Bez zależności.
+
+     const report = new LiveReport();          // hash z ?hash= w adresie
+     const files = await report.list();        // null = folderu jeszcze nie ma
+     const status = await report.status();     // status.json albo null
+     const data = await report.readJson("etap1/wynik.json");
+     img.src = report.url("photos/IMG_1.jpg", file.revision);
+
+   Tryb (report.mode) rozpoznawany z adresu strony:
+     "cloud"  strona z bucketu — pliki z <folder strony>/<hash>/, spis
+              z index.json (przeglądarka nie może listować bucketu S3)
+     "local"  strona z mini serwera (127.0.0.1 / localhost) — spis to
+              prawdziwa zawartość folderu (/__list__, także pliki wrzucone
+              ręcznie) w kolejności z index.json
+     "file"   strona otwarta z dysku — jak "local", serwer z ?server=
+   Każde pobranie omija cache (cache: "no-store" + parametr t=<czas>).
+   Klasa niczego nie odświeża sama — cykliczne pobieranie robi widok.
+   ========================================================================= */
+class LiveReport {
+  static DEFAULT_SERVER = "http://127.0.0.1:8765/";
+  static LOCAL_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
+  static INDEX = "index.json";
+  static STATUS = "status.json";
+
+  /**
+   * @param {object} [options]
+   * @param {string} [options.hash]    hash zestawu (domyślnie ?hash= z adresu)
+   * @param {string} [options.server]  adres mini serwera dla strony otwartej
+   *                                   z dysku (domyślnie ?server= albo
+   *                                   DEFAULT_SERVER)
+   */
+  constructor(options = {}) {
+    const params = new URLSearchParams(location.search);
+    this.hash = String(options.hash ?? params.get("hash") ?? "")
+      .trim().toLowerCase();
+    this.mode = location.protocol === "file:" ? "file"
+      : LiveReport.LOCAL_HOSTS.includes(location.hostname) ? "local" : "cloud";
+    this.local = this.mode !== "cloud";
+    const server = String(options.server ?? params.get("server")
+                          ?? LiveReport.DEFAULT_SERVER);
+    this.base = this.mode === "file"
+      ? new URL(server.endsWith("/") ? server : server + "/")
+      : new URL("./", location.href);
+    this.folder = new URL(this.hash + "/", this.base);
+  }
+
+  /** Czy hash ma poprawną postać (hex, jak z LiveReport.photo_hash). */
+  get valid() {
+    return /^[0-9a-f]{8,64}$/.test(this.hash);
+  }
+
+  /**
+   * Adres pliku z folderu zestawu. Podaj version (np. file.revision), by
+   * przeglądarka pobrała plik ponownie tylko wtedy, gdy się zmienił.
+   */
+  url(name, version) {
+    const path = String(name).split("/").map(encodeURIComponent).join("/");
+    const url = new URL(path, this.folder);
+    if (version !== undefined && version !== null) {
+      url.searchParams.set("v", String(version));
+    }
+    return url.href;
+  }
+
+  /** Spis index.json (prowadzi go Python) albo null, gdy go jeszcze nie ma. */
+  async index() {
+    try {
+      return await this.#get(new URL(LiveReport.INDEX, this.folder));
+    } catch (error) {
+      if (error.status === 404 || error.status === 403) return null;
+      throw error;
+    }
+  }
+
+  /**
+   * Pliki zestawu w kolejności dodania:
+   *   [{name, type, size, updated, revision}]
+   * albo null, gdy folderu jeszcze nie ma (np. link z preview otwarty przed
+   * startem analizy). revision zmienia się przy każdej zmianie pliku.
+   */
+  async list() {
+    this.#check();
+    const index = await this.index();
+    let files = index ? (index.files || []) : null;
+    if (this.local) {
+      let listing = null;
+      try {
+        listing = await this.#get(new URL(
+          "__list__?prefix=" + encodeURIComponent(this.hash + "/"), this.base));
+      } catch (error) {
+        if (!index) throw error;
+      }
+      if (listing) {
+        if (!index && !listing.files.length) return null;
+        const real = new Map(listing.files.map((f) => [f.name, f]));
+        const known = new Set((files || []).map((f) => f.name));
+        files = (files || []).filter((f) => real.has(f.name))
+          .map((f) => ({ ...real.get(f.name), type: f.type || real.get(f.name).type }));
+        for (const f of listing.files) if (!known.has(f.name)) files.push(f);
+      }
+    }
+    return files;
+  }
+
+  /** Zawartość pliku jako Blob (np. obraz do URL.createObjectURL). */
+  async read(name) {
+    this.#check();
+    return this.#get(this.url(name), "blob");
+  }
+
+  /** Zawartość pliku jako tekst. */
+  async readText(name) {
+    this.#check();
+    return this.#get(this.url(name), "text");
+  }
+
+  /** Zawartość pliku JSON jako obiekt. */
+  async readJson(name) {
+    this.#check();
+    return this.#get(this.url(name), "json");
+  }
+
+  /**
+   * Stan analizy (status.json z live.status(...) w Pythonie):
+   * {message, progress, done, time, ...} albo null, gdy go nie ma.
+   */
+  async status() {
+    try {
+      return await this.readJson(LiveReport.STATUS);
+    } catch (error) {
+      if (error.status === 404 || error.status === 403) return null;
+      throw error;
+    }
+  }
+
+  /**
+   * Rodzaj pliku do wyświetlenia: "image" | "json" | "text" | "html" |
+   * "other" (wg typu ze spisu, a gdy go brak — wg rozszerzenia).
+   */
+  static kindOf(file) {
+    const type = String(file.type || "").toLowerCase();
+    const ext = String(file.name).split(".").pop().toLowerCase();
+    if (type.startsWith("image/")) return "image";
+    if (type.includes("json") || ext === "json") return "json";
+    if (type.startsWith("text/html") || ext === "html") return "html";
+    if (type.startsWith("text/") ||
+        ["txt", "csv", "log", "md", "yaml", "yml"].includes(ext)) return "text";
+    return "other";
+  }
+
+  /**
+   * Różnica między dwoma wynikami list() — do cyklicznego pobierania:
+   *   {added: [plik], changed: [plik], removed: [nazwa]}
+   */
+  static changes(before, after) {
+    const old = new Map((before || []).map((f) => [f.name, f]));
+    const now = new Set((after || []).map((f) => f.name));
+    const result = { added: [], changed: [], removed: [] };
+    for (const file of after || []) {
+      const previous = old.get(file.name);
+      if (!previous) result.added.push(file);
+      else if (String(previous.revision) !== String(file.revision)) {
+        result.changed.push(file);
+      }
+    }
+    for (const name of old.keys()) if (!now.has(name)) result.removed.push(name);
+    return result;
+  }
+
+  // Pobranie bez cache; błąd HTTP -> Error z polem status.
+  async #get(url, as = "json") {
+    const target = new URL(url);
+    target.searchParams.set("t", Date.now());
+    const reply = await fetch(target, { cache: "no-store" });
+    if (!reply.ok) {
+      throw Object.assign(new Error(`HTTP ${reply.status}: ${target.pathname}`),
+                          { status: reply.status });
+    }
+    return as === "json" ? reply.json() : as === "blob" ? reply.blob()
+      : reply.text();
+  }
+
+  #check() {
+    if (!this.valid) {
+      throw new Error("LiveReport: no valid ?hash= in the page address");
+    }
+  }
+}
+</script>
+
+<script id="live-report-view">
+"use strict";
+/* =========================================================================
+   Przykładowy widok — korzysta wyłącznie z klasy LiveReport. Pobiera dane
+   raz po otwarciu strony i po kliknięciu "Refresh" (bez automatycznego
+   odświeżania). Do zastąpienia albo rozbudowy.
+   ========================================================================= */
+const report = new LiveReport();
+const $ = (selector) => document.querySelector(selector);
+const MAX_TEXT_BYTES = 300000;            // większe pliki tekstowe: tylko link
+const MODE_LABEL = { cloud: "cloud", local: "local server", file: "opened from disk" };
+
+function notice(text) {
+  $("#notice").textContent = text || "";
+  $("#notice").hidden = !text;
+}
+
+function size(bytes) {
+  if (bytes == null) return "";
+  if (bytes < 1024) return bytes + " B";
+  if (bytes < 1048576) return (bytes / 1024).toFixed(1) + " KB";
+  return (bytes / 1048576).toFixed(1) + " MB";
+}
+
+function time(iso) {
+  const date = iso ? new Date(iso) : null;
+  return date && !isNaN(date) ? date.toLocaleTimeString() : "";
+}
+
+function showStatus(status) {
+  const box = $("#status");
+  box.hidden = !status;
+  if (!status) return;
+  box.classList.toggle("done", Boolean(status.done));
+  $("#status-message").textContent = status.message || (status.done ? "Finished" : "Working…");
+  const progress = typeof status.progress === "number"
+    ? Math.max(0, Math.min(1, status.progress)) : null;
+  $("#status-bar").hidden = progress === null;
+  $("#status-bar div").style.width = 100 * (progress || 0) + "%";
+  const details = $("#status-details");
+  details.replaceChildren();
+  for (const [key, value] of Object.entries(status)) {
+    if (["message", "progress", "done", "time"].includes(key)) continue;
+    const dt = document.createElement("dt");
+    const dd = document.createElement("dd");
+    dt.textContent = key;
+    dd.textContent = typeof value === "object" ? JSON.stringify(value) : String(value);
+    details.append(dt, dd);
+  }
+  details.hidden = !details.children.length;
+}
+
+async function fileCard(file) {
+  const card = document.createElement("article");
+  card.className = "card file";
+  const head = document.createElement("div");
+  head.className = "head";
+  const name = document.createElement("a");
+  name.className = "name";
+  name.href = report.url(file.name, file.revision);
+  name.target = "_blank";
+  name.rel = "noopener";
+  name.textContent = file.name;
+  const info = document.createElement("span");
+  info.className = "info";
+  info.textContent = [size(file.size), time(file.updated)].filter(Boolean).join(" · ");
+  head.append(name, info);
+  const body = document.createElement("div");
+  body.className = "body";
+  card.append(head, body);
+
+  const kind = LiveReport.kindOf(file);
+  const tooBig = file.size > MAX_TEXT_BYTES;
+  try {
+    if (kind === "image") {
+      const img = document.createElement("img");
+      img.alt = file.name;
+      img.src = report.url(file.name, file.revision);
+      body.append(img);
+    } else if ((kind === "json" || kind === "text") && !tooBig) {
+      const pre = document.createElement("pre");
+      pre.textContent = kind === "json"
+        ? JSON.stringify(await report.readJson(file.name), null, 2)
+        : await report.readText(file.name);
+      body.append(pre);
+      card.classList.add("wide");
+    } else {
+      const link = name.cloneNode();
+      link.className = "link";
+      link.textContent = "Open " + file.name + (file.size ? " (" + size(file.size) + ")" : "");
+      body.append(link);
+    }
+  } catch (error) {
+    body.textContent = "Cannot show this file (" + error.message + ").";
+  }
+  return card;
+}
+
+async function show() {
+  $("#refresh").disabled = true;
+  try {
+    const files = await report.list();
+    if (files === null) {
+      notice("The analysis has not started yet. Press Refresh in a moment.");
+      showStatus(null);
+      $("#files").replaceChildren();
+    } else {
+      showStatus(await report.status());
+      const cards = await Promise.all(files
+        .filter((f) => f.name !== LiveReport.STATUS).map(fileCard));
+      $("#files").replaceChildren(...cards);
+      notice(cards.length || !$("#status").hidden ? "" : "No results yet.");
+    }
+    $("#loaded").textContent = "loaded " + new Date().toLocaleTimeString();
+  } catch (error) {
+    notice(report.mode === "file"
+      ? "Opened from disk and no local server answers at " + report.base +
+        " — start it with: python live_report.py serve " +
+        "(or add &server=http://127.0.0.1:PORT/ to this address)."
+      : "Cannot load the results (" + error.message + ").");
+  } finally {
+    $("#refresh").disabled = false;
+  }
+}
+
+$("#mode").textContent = MODE_LABEL[report.mode];
+$("#hash").textContent = report.hash || "—";
+if (report.valid) {
+  $("#index-link").href = new URL(LiveReport.INDEX, report.folder).href;
+  $("#refresh").addEventListener("click", show);
+  show();
+} else {
+  notice("This link has no valid ?hash= parameter.");
+  $("#index-link").hidden = true;
+  $("#refresh").hidden = true;
+}
+</script>
+</body>
+</html>
