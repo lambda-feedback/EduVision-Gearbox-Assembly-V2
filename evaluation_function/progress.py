@@ -14,7 +14,8 @@ przerywa analizy (tylko wpis w logu). Kolejne zapisy state.json są łączone
 Magazyn: obiekt z metodą put(ścieżka, bajty, typ). LocalStore — folder
 (testy lokalne, EDUVISION_PROGRESS_DIR); LiveStore — LiveReport
 (live_report/: bucket S3 feedbacku albo jego tryb lokalny), identyfikator
-= hash percepcyjny zdjęć LiveReport (ten sam link policzy preview).
+= inputs.report_hash(response), z adresów zdjęć (ten sam link policzy
+preview: LiveReport.link(inputs.report_hash(response))).
 
 Format state.json (wersja 1):
     {"version": 1, "run": <identyfikator>, "started": <czas unix>,
@@ -103,16 +104,19 @@ class LiveStore:
     """Magazyn przez LiveReport (live_report/). LiveReport.init (hash
     zdjęć, przygotowanie folderu, wgranie strony) trwa kilka sekund, więc
     robi go prepare() w wątku w tle reportera, a nie start analizy.
-    Ścieżki "<run>/plik" zapisywane są jako "plik" w folderze z hashem."""
+    Ścieżki "<run>/plik" zapisywane są jako "plik" w folderze z hashem.
+    run: hash policzony z adresów zdjęć; None — LiveReport policzy go ze
+    zdjęć."""
 
-    def __init__(self, images):
+    def __init__(self, images, run=None):
         self.images = images
+        self.run = run
         self.live = None
 
     def prepare(self):
         """Inicjalizacja LiveReport; zwraca identyfikator (hash zdjęć)."""
         from .live_report.live_report import LiveReport
-        self.live = LiveReport.init(list(self.images))
+        self.live = LiveReport.init(list(self.images), report_hash=self.run)
         _log(f"report {self.live.report_url()}")
         return self.live.hash
 
@@ -128,14 +132,14 @@ class _NullStore:
         pass
 
 
-def default_store(images=()):
+def default_store(images=(), run=None):
     folder = os.environ.get("EDUVISION_PROGRESS_DIR", "").strip()
     if folder:
         return LocalStore(folder)
     if os.environ.get("EDUVISION_LIVE", "1") != "0" and images and (
             os.environ.get("S3_BUCKET_URI", "").strip()
             or os.environ.get("EDUVISION_LIVE_LOCAL") == "1"):
-        return LiveStore(images)
+        return LiveStore(images, run)
     return None
 
 
@@ -684,7 +688,7 @@ def _simplify(polygon, epsilon):
 def start(images, input_dir, config, store=None, run=None):
     """Reporter tej analizy albo None (postęp wyłączony / błąd)."""
     global _ACTIVE
-    store = store or default_store(images)
+    store = store or default_store(images, run)
     if store is None:
         return None
     try:

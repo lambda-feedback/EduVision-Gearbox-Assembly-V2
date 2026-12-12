@@ -52,6 +52,10 @@ ENV EDUVISION_WORK_DIR=/tmp/eduvision \
     YOLO_OFFLINE=1 \
     YOLO_VERBOSE=False
 
+# Live report (evaluation_function/live_report): folders with student data
+# not used for this many days are emptied in the background (0 = never).
+ENV EDUVISION_LIVE_KEEP_DAYS=60
+
 # Analysis: CAD fitting and multi-view fusion (the slowest stages with
 # parts) run in a process pool forked at the start of each request
 # (EDUVISION_WORKERS=auto: one process per available CPU, limited by free

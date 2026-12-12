@@ -2,9 +2,9 @@
 LiveReport — podgląd na żywo: pliki z analizy w chmurze + strona report.html.
 
 W skrócie:
-    1. LiveReport.init(zdjęcia) liczy z całego zestawu zdjęć hash
-       percepcyjny — identyfikator, który się nie zmienia, gdy te same
-       zdjęcia przyjdą w innej rozdzielczości albo innym formacie.
+    1. LiveReport.init(zdjęcia) liczy hash zestawu zdjęć — z ich adresów
+       URL (każdy upload ma własny adres, więc nawet bardzo podobne zdjęcia
+       dwóch uczniów się nie pomylą), a dla zdjęć bez adresu — z pikseli.
     2. W magazynie (S3, jak obrazy w feedbacku, albo folder na dysku
        w trybie lokalnym) powstaje folder o nazwie hasha. Jeśli już był,
        jego zawartość jest usuwana (gdy nie wolno usuwać — nadpisywana
@@ -15,11 +15,14 @@ W skrócie:
     4. report_url() zwraca link report.html?hash=<hash>; na stronie klasa
        LiveReport (JS — odpowiednik tej klasy do odczytu) pobiera spis
        i pliki; kiedy i jak często — decyduje widok strony.
+    5. W tle sprzątacz opróżnia foldery nieużywane dłużej niż 60 dni
+       (EDUVISION_LIVE_KEEP_DAYS). Nie wstrzymuje analizy.
 
 Układ w magazynie (root domyślnie "eduvision/gearbox-live"):
     <root>/report.html             strona — jedna wspólna dla wszystkich
     <root>/<hash>/index.json       spis plików (prowadzi go LiveReport)
     <root>/<hash>/<twoje pliki>
+    <root>/_days/<data>.json       dziennik sprzątacza: hashe z danego dnia
 
 Plik jest samodzielny (Pillow, numpy, requests; dla S3 także botocore —
 instalowany razem z lf_toolkit). Instrukcja z przykładami: README.md obok.
@@ -33,6 +36,7 @@ import io
 import json
 import mimetypes
 import os
+import random
 import re
 import socket
 import subprocess
@@ -45,7 +49,7 @@ import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -69,11 +73,21 @@ DEFAULT_IDLE_S = 3600          # lokalny serwer kończy się po godzinie ciszy
 NO_CACHE = "no-store, no-cache, max-age=0, must-revalidate"
 SERVER_APP = "eduvision-live"
 
-# Hash percepcyjny (zmiana tych wartości = inne identyfikatory, więc też
-# zmiana HASH_VERSION).
-HASH_VERSION = "v1"
-HASH_GRID = 8                  # 8x8 komórek jasności = 64 bity na zdjęcie
+# Hash zestawu zdjęć (zmiana sposobu liczenia = inne identyfikatory, więc
+# też zmiana HASH_VERSION).
+HASH_VERSION = "v2"
 HASH_LENGTH = 20               # znaki hex identyfikatora zestawu (80 bitów)
+# Parametry podpisu w adresie (S3, GCS, CloudFront) — zmieniają się przy
+# każdym podpisaniu, choć plik jest ten sam; nie wchodzą do hasha.
+SIGNATURE_PARAMS = re.compile(
+    r"^(x-amz-.*|x-goog-.*|awsaccesskeyid|googleaccessid|signature|expires"
+    r"|key-pair-id|policy)$", re.I)
+
+# Sprzątacz starych folderów.
+KEEP_DAYS = 60                 # domyślnie; EDUVISION_LIVE_KEEP_DAYS, 0 = wył.
+DAYS = "_days"                 # <root>/_days/<data>.json: hashe z tego dnia
+DAYS_DONE = f"{DAYS}/cleaned.json"   # do którego dnia już posprzątano
+DAYS_START = date(2026, 12, 12)      # wcześniej dziennika nie było
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif",
                     ".tiff", ".heic", ".heif"}
@@ -111,15 +125,20 @@ class LiveReport:
         reset      True — wyczyść folder, jeśli już istnieje; False —
                    dołącz do istniejącego (np. drugi proces tej samej
                    analizy)
+        report_hash  gotowy hash (z photo_hash), gdy został policzony
+                   wcześniej z adresów zdjęć, a tu są już tylko bajty
+        keep_days  po ilu dniach sprzątacz opróżnia stare foldery
+                   (domyślnie EDUVISION_LIVE_KEEP_DAYS albo 60; 0 = nigdy)
     """
 
     _instance = None
 
     def __init__(self, images, *, local=None, local_dir=None, port=None,
-                 root=None, reset=True):
+                 root=None, reset=True, report_hash=None, keep_days=None):
         self._sources = _as_list(images)
-        self.image_hashes = self.photo_hashes(self._sources)
-        self.hash = _combine(self.image_hashes)
+        if report_hash is not None and not _is_hash(report_hash):
+            raise LiveReportError(f"invalid report_hash: {report_hash!r}")
+        self.hash = report_hash or self.photo_hash(self._sources)
         self._lock = threading.RLock()
         self._store = _open_store(local, local_dir, port, root)
         self.local = isinstance(self._store, _LocalStore)
@@ -138,6 +157,9 @@ class LiveReport:
                 self._created = remote.get("created", self._created)
             self._write_index()
         LiveReport._instance = self
+        # Na samym końcu: wątek w tle, init na niego nie czeka.
+        self.cleaner = _Cleaner(self._store, self.hash, keep_days)
+        self.cleaner.start()
 
     # ------------------------------------------------------ singleton
 
@@ -156,42 +178,39 @@ class LiveReport:
     # ----------------------------------------------------------- hash
 
     @staticmethod
-    def image_hash(image):
-        """Hash percepcyjny jednego zdjęcia: 16 znaków hex (64 bity).
-
-        Zdjęcie (po obrocie z EXIF) jest uśredniane do siatki 8x8 komórek
-        jasności; bit = komórka jaśniejsza od mediany komórek (zawsze
-        połowa bitów to jedynki). Uśrednianie (BOX) sprawia, że
-        rozdzielczość, format i kompresja prawie nie zmieniają wyniku;
-        próg w medianie jest stabilniejszy niż w średniej (testy: README).
-        """
-        img = _load_image(image)
-        side = HASH_GRID * 8
-        small = np.asarray(img.resize((side, side), Image.BOX), np.float64)
-        gray = small @ np.array([0.299, 0.587, 0.114])
-        cells = gray.reshape(HASH_GRID, 8, HASH_GRID, 8).mean(axis=(1, 3))
-        bits = (cells > np.median(cells)).flatten()
-        value = int("".join("1" if b else "0" for b in bits), 2)
-        return f"{value:0{(len(bits) + 3) // 4}x}"
-
-    @staticmethod
-    def photo_hashes(images):
-        """Hashe wszystkich zdjęć (kolejność jak na wejściu); równolegle."""
-        sources = _as_list(images)
-        if len(sources) == 1:
-            return [LiveReport.image_hash(sources[0])]
-        with ThreadPoolExecutor(max_workers=min(4, len(sources))) as pool:
-            return list(pool.map(LiveReport.image_hash, sources))
-
-    @staticmethod
     def photo_hash(images):
-        """Identyfikator zestawu zdjęć: 20 znaków hex.
+        """Identyfikator zestawu zdjęć (nazwa folderu): 20 znaków hex.
 
-        Liczony ze wszystkich zdjęć: posortowane hashe zdjęć (kolejność
-        zdjęć nie ma znaczenia) -> SHA-256. Ten sam identyfikator dostaje
-        tylko zestaw, w którym każde zdjęcie ma swój odpowiednik.
+        Każde zdjęcie ma swój klucz (image_hash); posortowane klucze
+        (kolejność zdjęć nie ma znaczenia) -> SHA-256. Preview i ocena
+        dostają te same adresy zdjęć, więc policzą ten sam hash — trzeba
+        tylko w obu miejscach podać zdjęcia w tej samej postaci (adresy
+        albo same zdjęcia).
         """
-        return _combine(LiveReport.photo_hashes(images))
+        sources = _as_list(images)
+        with ThreadPoolExecutor(max_workers=min(4, len(sources))) as pool:
+            keys = sorted(pool.map(LiveReport.image_hash, sources))
+        text = HASH_VERSION + ":" + ",".join(keys)
+        return hashlib.sha256(text.encode("ascii")).hexdigest()[:HASH_LENGTH]
+
+    @staticmethod
+    def image_hash(image):
+        """Klucz jednego zdjęcia: SHA-256 (64 znaki hex).
+
+        Zdjęcie z adresem URL — z adresu, bez pobierania (parametry podpisu
+        pominięte). Bez adresu (plik, bajty, data URI, PIL, numpy) —
+        z dokładnych pikseli po obrocie z EXIF: ten sam obraz zapisany
+        bez strat w innym pliku da ten sam klucz, a każde inne zdjęcie,
+        nawet bardzo podobne, inny.
+        """
+        if isinstance(image, str) and re.match(r"^https?:", image, re.I):
+            return hashlib.sha256(
+                ("url:" + _photo_address(image)).encode("utf-8")).hexdigest()
+        img = _load_image(image)
+        digest = hashlib.sha256(
+            f"pixels:{img.width}x{img.height}:".encode("ascii"))
+        digest.update(img.tobytes())
+        return digest.hexdigest()
 
     # ---------------------------------------------------------- linki
 
@@ -199,10 +218,10 @@ class LiveReport:
     def link(cls, images_or_hash, *, local=None, local_dir=None, port=None,
              root=None):
         """Link do raportu bez tworzenia folderu (np. w preview, zanim
-        ruszy analiza). Przyjmuje zdjęcia albo gotowy hash."""
+        ruszy analiza). Przyjmuje zdjęcia albo gotowy hash. Adresów URL
+        nie pobiera, więc jest natychmiastowy."""
         value = images_or_hash
-        if not (isinstance(value, str) and re.fullmatch(r"[0-9a-f]{8,64}",
-                                                        value)):
+        if not _is_hash(value):
             value = cls.photo_hash(value)
         store = _open_store(local, local_dir, port, root)
         return f"{store.url(REPORT)}?hash={value}"
@@ -413,8 +432,7 @@ class LiveReport:
         files = sorted(self._files.values(), key=lambda f: f["added"])
         index = {"hash": self.hash, "created": self._created,
                  "updated": _now(), "revision": self._revision,
-                 "photos": len(self.image_hashes),
-                 "image_hashes": self.image_hashes, "files": files}
+                 "photos": len(self._sources), "files": files}
         self._store.put(f"{self.hash}/{INDEX}",
                         json.dumps(index, indent=1).encode("utf-8"),
                         "application/json; charset=utf-8")
@@ -445,6 +463,105 @@ class LiveReport:
         return bool(changed)
 
 
+# ========================================================= sprzątacz
+
+class _Cleaner:
+    """
+    Opróżnia w tle foldery zestawów nieużywane dłużej niż keep_days dni:
+    każdy plik jest nadpisywany pustą zawartością (to działa także bez
+    prawa do usuwania). Strony i modeli (<root>/report.html, models/) nie
+    rusza — tylko foldery o nazwie będącej hashem.
+
+    Bucketu nie wolno listować, więc skąd znać stare foldery? Każdy init
+    dopisuje swój hash do dziennika dnia (<root>/_days/2026-12-12.json),
+    a sprzątacz przegląda dzienniki starsze niż keep_days. Przerwany
+    w połowie (koniec procesu) dokończy przy następnym zgłoszeniu: dzień
+    jest odhaczany (cleaned.json) dopiero, gdy jest pusty.
+
+    Jeden wątek-demon, pliki po kolei: analiza na niego nie czeka, koniec
+    procesu go ucina, a błąd trafia tylko do logu.
+    """
+
+    _busy = threading.Lock()        # w procesie sprząta jeden wątek naraz
+
+    def __init__(self, store, own_hash, keep_days=None):
+        self.store, self.own_hash = store, own_hash
+        self.keep_days = (_env_int("EDUVISION_LIVE_KEEP_DAYS", KEEP_DAYS)
+                          if keep_days is None else int(keep_days))
+        self.emptied = 0            # opróżnione foldery
+        self.error = None
+        self._thread = threading.Thread(target=self._run, daemon=True,
+                                        name="live-report-cleaner")
+
+    def start(self):
+        self._thread.start()
+
+    def join(self, timeout=None):
+        """Czeka na koniec sprzątania (testy, skrypty)."""
+        self._thread.join(timeout)
+
+    def _run(self):
+        try:
+            self._note(self.own_hash, _today())
+            if self.keep_days > 0 and self._busy.acquire(blocking=False):
+                try:
+                    self._clean()
+                finally:
+                    self._busy.release()
+        except Exception as exc:
+            self.error = exc
+            _log(f"cleaner stopped: {exc!r}")
+        if self.emptied:
+            _log(f"cleaner: emptied {self.emptied} folder(s) not used for "
+                 f"over {self.keep_days} days")
+
+    def _note(self, own_hash, day):
+        """Dopisuje hash do dziennika dnia (równoległe zapisy nie giną)."""
+        def add(body):
+            sets = _json_or(body, {}).get("sets", [])
+            if own_hash in sets:
+                return None
+            return json.dumps({"sets": sets + [own_hash]}).encode("ascii")
+
+        self.store.update(f"{DAYS}/{day}.json", add)
+
+    def _clean(self):
+        limit = _today() - timedelta(days=self.keep_days)
+        done = _json_or(self.store.get(DAYS_DONE), {}).get("until")
+        day = (date.fromisoformat(done) + timedelta(days=1) if done
+               else DAYS_START)
+        while day < limit:
+            journal = f"{DAYS}/{day}.json"
+            sets = _json_or(self.store.get(journal), {}).get("sets", [])
+            for name in sets:
+                if _is_hash(name) and name != self.own_hash:
+                    self._empty(name, limit)
+            if sets:
+                self.store.put(journal, b"", "application/json")
+            self.store.put(DAYS_DONE, json.dumps(
+                {"until": day.isoformat()}).encode("ascii"),
+                "application/json")
+            day += timedelta(days=1)
+
+    def _empty(self, name, limit):
+        """Nadpisuje pliki folderu pustą zawartością. Spis (index.json) na
+        końcu: przerwane sprzątanie wie, co zostało."""
+        index = _json_or(self.store.get(f"{name}/{INDEX}"), {})
+        used = _day_of(index.get("updated"))
+        if used is not None and used >= limit:
+            self._note(name, used)      # użyty ponownie — przyjdzie jego dzień
+            return
+        files = {entry["name"] for entry in index.get("files", [])
+                 if entry.get("name")}
+        listed = self.store.list(f"{name}/") or {}
+        files |= {file for file, size in listed.items() if size}
+        if not index and not files:
+            return                      # już opróżniony
+        for file in sorted(files - {INDEX}) + [INDEX]:
+            self.store.put(f"{name}/{file}", b"", _OCTET)
+        self.emptied += 1
+
+
 # ===================================================== magazyn: S3
 
 class _S3Store:
@@ -470,26 +587,53 @@ class _S3Store:
         return f"{self.base}/{key}"
 
     def put(self, key, body, ctype):
-        reply = self._send("PUT", self.url(key), body, {
-            "Content-Type": ctype, "Cache-Control": NO_CACHE})
+        reply = self._put(key, body, ctype)
         if reply.status_code != 200:
             raise LiveReportError(
                 f"upload of {key} failed: HTTP {reply.status_code} "
                 f"{reply.text[:300]}")
 
+    def _put(self, key, body, ctype, **conditions):
+        return self._send("PUT", self.url(key), body, {
+            "Content-Type": ctype, "Cache-Control": NO_CACHE, **conditions})
+
+    def update(self, key, change):
+        """Odczyt, change(bajty albo None) -> nowe bajty (None = bez zmian)
+        i zapis warunkowy: gdy inna instancja zapisała plik w międzyczasie
+        (409/412), całość od nowa — żadna zmiana nie ginie. Magazyn bez
+        zapisów warunkowych: zwykły zapis."""
+        for attempt in range(20):
+            old, etag = self._fetch(key)
+            body = change(old)
+            if body is None:
+                return
+            reply = self._put(key, body, "application/json",
+                              **({"If-Match": etag} if etag
+                                 else {"If-None-Match": "*"}))
+            if reply.status_code == 200:
+                return
+            if reply.status_code not in (404, 409, 412):
+                return self.put(key, body, "application/json")
+            time.sleep(random.uniform(0.02, 0.1) * (attempt + 1))
+        raise LiveReportError(f"update of {key} failed: too many conflicts")
+
     def get(self, key):
-        """Bajty albo None (brak pliku; S3 bez prawa listowania zgłasza
-        brak jako 403). Gdy podpisane żądanie nie przejdzie — publiczny
-        odczyt."""
+        """Bajty albo None (brak pliku)."""
+        return self._fetch(key)[0]
+
+    def _fetch(self, key):
+        """(bajty, ETag) albo (None, None) — brak pliku; S3 bez prawa
+        listowania zgłasza brak jako 403. Gdy podpisane żądanie nie
+        przejdzie — publiczny odczyt."""
         url = self.url(key)
         reply = self._send("GET", url)
         if reply.status_code == 403:
             reply = _session().get(url, timeout=TIMEOUT_S,
                                    headers={"Cache-Control": "no-cache"})
         if reply.status_code == 200:
-            return reply.content
+            return reply.content, reply.headers.get("ETag")
         if reply.status_code in (403, 404):
-            return None
+            return None, None
         raise LiveReportError(f"reading {key} failed: HTTP "
                               f"{reply.status_code} {reply.text[:300]}")
 
@@ -582,6 +726,8 @@ class _LocalStore:
     report.html czyta pliki. Serwer działa też po zakończeniu programu
     (aż do DEFAULT_IDLE_S bez żądań), więc link działa dalej."""
 
+    _update_lock = threading.Lock()
+
     def __init__(self, folder, port):
         self.dir = Path(folder).resolve()
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -610,6 +756,13 @@ class _LocalStore:
                 time.sleep(0.05)
         tmp.unlink(missing_ok=True)
         raise LiveReportError(f"cannot write {path}")
+
+    def update(self, key, change):
+        """Jak _S3Store.update (w obrębie jednego procesu)."""
+        with self._update_lock:
+            body = change(self.get(key))
+            if body is not None:
+                self.put(key, body, "application/json")
 
     def get(self, key):
         path = self._path(key)
@@ -889,9 +1042,46 @@ def _from_array(array):
     return Image.fromarray(array.squeeze())
 
 
-def _combine(image_hashes):
-    text = HASH_VERSION + ":" + ",".join(sorted(image_hashes))
-    return hashlib.sha256(text.encode("ascii")).hexdigest()[:HASH_LENGTH]
+def _is_hash(value):
+    return isinstance(value, str) and re.fullmatch(
+        r"[0-9a-f]{%d}" % HASH_LENGTH, value) is not None
+
+
+def _photo_address(url):
+    """Adres zdjęcia bez tego, co nie wskazuje pliku: protokołu, kotwicy
+    i parametrów podpisu. Pozostałe parametry zostają (np. ?id=... też
+    rozróżnia pliki)."""
+    parts = urllib.parse.urlsplit(url.strip())
+    query = sorted((name, value) for name, value in urllib.parse.parse_qsl(
+        parts.query, keep_blank_values=True)
+        if not SIGNATURE_PARAMS.match(name))
+    return json.dumps([parts.netloc.lower(),
+                       urllib.parse.unquote(parts.path), query])
+
+
+def _json_or(data, default):
+    """Słownik JSON z bajtów; pusty, brakujący albo uszkodzony -> default."""
+    try:
+        value = json.loads(data) if data else None
+    except ValueError:
+        value = None
+    return value if isinstance(value, dict) else default
+
+
+def _today():
+    return datetime.now(timezone.utc).date()
+
+
+def _day_of(text):
+    """Data z zapisu _iso() albo None."""
+    try:
+        return date.fromisoformat(str(text)[:10])
+    except ValueError:
+        return None
+
+
+def _log(text):
+    print(f"[eduvision] live report: {text}", file=sys.stderr, flush=True)
 
 
 def _encode(name, data, content_type):
@@ -1034,7 +1224,7 @@ def _main(argv=None):
     cmd = commands.add_parser("hash", help="hash zestawu zdjęć")
     cmd.add_argument("photos", nargs="+")
     cmd.add_argument("--each", action="store_true",
-                     help="osobny hash każdego zdjęcia")
+                     help="osobny klucz każdego zdjęcia")
 
     cmd = commands.add_parser("demo", help="przykładowy raport z plikami")
     cmd.add_argument("photos", nargs="+")

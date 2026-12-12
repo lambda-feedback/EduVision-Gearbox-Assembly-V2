@@ -355,6 +355,19 @@ class TestProgress(unittest.TestCase):
         self.assertEqual(live.uploads, [("img/A.jpg", "image/jpeg"),
                                         ("state.json", "application/json")])
 
+    def test_report_hash_from_urls_reaches_live_report(self):
+        """Hash z adresów zdjęć (inputs.report_hash) -> folder raportu."""
+        env = {"EDUVISION_PROGRESS_DIR": "", "EDUVISION_LIVE_LOCAL": "1"}
+        with mock.patch.dict(os.environ, env):
+            store = progress.default_store(self.images, "0123456789abcdef0123")
+        live = SimpleNamespace(hash="0123456789abcdef0123",
+                               report_url=lambda: "url")
+        with mock.patch("evaluation_function.live_report.live_report."
+                        "LiveReport.init", return_value=live) as init:
+            self.assertEqual(store.prepare(), "0123456789abcdef0123")
+        self.assertEqual(init.call_args.kwargs,
+                         {"report_hash": "0123456789abcdef0123"})
+
     def test_thumbnail_names_are_cleaned(self):
         """Nazwy miniatur tylko z A-Z a-z 0-9 . _ - (jak LiveReport), bez
         kolizji."""

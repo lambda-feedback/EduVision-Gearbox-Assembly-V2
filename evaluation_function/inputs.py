@@ -105,6 +105,24 @@ def collect_sources(value, name=None, out=None):
     return out
 
 
+def report_hash(response):
+    """
+    Identyfikator raportu na żywo (LiveReport) tego zgłoszenia — ten sam
+    w preview i w ocenie, bo liczony z tego samego: z adresów zdjęć (bez
+    pobierania), a dla zdjęć przesłanych w treści — z ich pikseli.
+    Link dla studenta: LiveReport.link(report_hash(response)).
+    None, gdy nie ma zdjęć albo któregoś nie da się odczytać.
+    """
+    from .live_report.live_report import LiveReport
+    sources = [source for _, source in collect_sources(response)]
+    try:
+        return LiveReport.photo_hash([
+            _fetch(source)[0] if source.startswith("base64:") else source
+            for source in sources[:MAX_IMAGES]])
+    except Exception:
+        return None
+
+
 def _sniff_extension(data):
     if data[:3] == b"\xff\xd8\xff":
         return ".jpg"

@@ -314,7 +314,8 @@ def run_job(job_dir, jobs_done=0, extra_stats=None):
         return feedback.build(run, job["problems"], Attacher(params), params)
 
     is_correct, items = pipeline.run(images, job["stages"], finish=finish,
-                                     outputs=job_outputs(params))
+                                     outputs=job_outputs(params),
+                                     report_hash=job.get("report_hash"))
     stats = {
         "analysis_seconds": round(time.time() - started, 1),
         "worker_jobs_before": jobs_done,

@@ -106,7 +106,7 @@ def _debug_item(stats, log=""):
     return ("debug", "\n\n" + "\n".join(lines) + "\n\n")
 
 
-def _run_in_process(images, stage_paths, problems, params):
+def _run_in_process(images, stage_paths, problems, params, report_hash=None):
     from . import pipeline
     from .attachments import Attacher
     from .worker import job_outputs
@@ -114,10 +114,11 @@ def _run_in_process(images, stage_paths, problems, params):
         images, stage_paths,
         finish=lambda run: feedback.build(run, problems, Attacher(params),
                                           params),
-        outputs=job_outputs(params))
+        outputs=job_outputs(params), report_hash=report_hash)
 
 
-def _write_job(job_dir, images, stage_paths, problems, params):
+def _write_job(job_dir, images, stage_paths, problems, params,
+               report_hash=None):
     (job_dir / "images").mkdir()
     for name, data in images:
         (job_dir / "images" / name).write_bytes(data)
@@ -126,6 +127,7 @@ def _write_job(job_dir, images, stage_paths, problems, params):
         "stages": [str(p) for p in stage_paths],
         "problems": problems,
         "params": params,
+        "report_hash": report_hash,
     }, ensure_ascii=False), encoding="utf-8")
 
 
@@ -470,9 +472,10 @@ def _clean_job(job_dir):
     shutil.rmtree(job_dir / "work", ignore_errors=True)
 
 
-def _run_in_subprocess(job_dir, images, stage_paths, problems, params):
+def _run_in_subprocess(job_dir, images, stage_paths, problems, params,
+                       report_hash=None):
     global _REUSE_FAILED, _WORKER
-    _write_job(job_dir, images, stage_paths, problems, params)
+    _write_job(job_dir, images, stage_paths, problems, params, report_hash)
     limit = float(os.environ.get("EDUVISION_TIME_LIMIT_S", "600"))
     started = time.time()
     mode = _worker_mode()
@@ -574,6 +577,8 @@ def evaluation_function(
         return _error(feedback._e(exc))
     download_seconds = round(time.time() - request_start, 1)
     _log(f"{len(images)} photo(s) downloaded in {download_seconds} s")
+    # Z adresów zdjęć — dalej są już tylko bajty.
+    report_hash = inputs.report_hash(response)
 
     job_dir = Path(tempfile.mkdtemp(prefix="job_", dir=_jobs_dir()))
     try:
@@ -585,12 +590,12 @@ def evaluation_function(
             stage_paths.append(path)
 
         if os.environ.get("EDUVISION_SUBPROCESS", "1") == "0":
-            is_correct, items = _run_in_process(images, stage_paths,
-                                                problems, params)
+            is_correct, items = _run_in_process(
+                images, stage_paths, problems, params, report_hash)
             return Result(is_correct=is_correct, feedback_items=items)
 
         result, stats, log = _run_in_subprocess(
-            job_dir, images, stage_paths, problems, params)
+            job_dir, images, stage_paths, problems, params, report_hash)
     finally:
         shutil.rmtree(job_dir, ignore_errors=True)
 

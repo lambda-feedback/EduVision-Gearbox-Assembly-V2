@@ -1,4 +1,5 @@
 import base64
+import json
 import os
 import sys
 import tempfile
@@ -71,6 +72,31 @@ class TestInputs(unittest.TestCase):
         self.assertEqual([n for n, _ in images],
                          ["image_01.jpg", "photo_1.jpg"])
         self.assertEqual(problems, [])
+
+    def test_report_hash_same_in_preview_and_evaluation(self):
+        def response(signature, comment=""):
+            return [{"url": f"https://b.s3.eu-west-2.amazonaws.com/{n}.jpg"
+                            f"?X-Amz-Signature={signature}", "name": "a.jpg",
+                     "type": "image/jpeg", "size": 1, "comment": comment}
+                    for n in range(3)]
+
+        with mock.patch("requests.get", side_effect=AssertionError):
+            first = inputs.report_hash(response("1"))
+            self.assertRegex(first, r"^[0-9a-f]{20}$")
+            # Inny podpis adresu, komentarz i zapis jako tekst JSON.
+            self.assertEqual(first, inputs.report_hash(response("2", "hi")))
+            self.assertEqual(first, inputs.report_hash(
+                json.dumps(response("3"))))
+            self.assertNotEqual(first, inputs.report_hash(response("1")[:2]))
+        self.assertIsNone(inputs.report_hash(None))
+        self.assertIsNone(inputs.report_hash([{"data": "bm90IGltYWdl"}]))
+
+    def test_report_hash_is_written_to_job(self):
+        with tempfile.TemporaryDirectory() as folder:
+            evaluation._write_job(Path(folder), [("a.jpg", b"x")], [], [], {},
+                                  "0123456789abcdef0123")
+            job = json.loads((Path(folder) / "job.json").read_text("utf-8"))
+        self.assertEqual(job["report_hash"], "0123456789abcdef0123")
 
     def test_load_images_rejects_non_images(self):
         uri = "data:text/plain;base64," + base64.b64encode(b"hello").decode()

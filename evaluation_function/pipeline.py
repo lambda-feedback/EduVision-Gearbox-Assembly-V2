@@ -523,7 +523,8 @@ def _reset_work_dir():
         folder.mkdir(parents=True)
 
 
-def run(images, stage_paths, finish=None, outputs=None, progress_store=None):
+def run(images, stage_paths, finish=None, outputs=None, progress_store=None,
+        report_hash=None):
     """
     images: [(nazwa pliku, bajty)], stage_paths: pliki YAML etapów.
     Wynik: słownik z raportami etapów (None, gdy etap nie powstał):
@@ -537,6 +538,8 @@ def run(images, stage_paths, finish=None, outputs=None, progress_store=None):
     None — wszystkie (jak w aplikacji).
     progress_store: magazyn postępu na żywo (progress.py); None — z
     EDUVISION_PROGRESS_DIR, a bez niej postęp wyłączony.
+    report_hash: identyfikator raportu na żywo (inputs.report_hash); None —
+    liczony ze zdjęć.
     """
     from . import progress
     with _LOCK:
@@ -551,7 +554,8 @@ def run(images, stage_paths, finish=None, outputs=None, progress_store=None):
         _set_outputs(outputs, mode)
         saved_argv = sys.argv
         started = time.time()
-        reporter = progress.start(images, INPUT_DIR, config, progress_store)
+        reporter = progress.start(images, INPUT_DIR, config, progress_store,
+                                  run=report_hash)
         with _captured_stdout() as log:
             try:
                 plan = [s for s in rp.STEPS if s[0] != "view"]
