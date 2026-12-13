@@ -320,6 +320,7 @@ const CLASS_LABELS = {gear_big: "Gear", gear_small: "Pinion", driving_gear: "Dri
 const RADIUS = {gear_big: 12, driving_gear: 3, engine: 6, long_spacer: 2.4, short_spacer: 2.4};
 const PINION_RADIUS = 3;
 const STALL_MS = 120000;             // no new event for this long = analysis stopped
+const EXPIRED_POLLS = 3;             // emptied folder seen this many times = report expired
 const MOTOR_TURNS_PER_S = 0.9;       // motor turns on screen (not the real 8000 rpm)
 
 const $ = id => document.getElementById(id);
@@ -335,6 +336,7 @@ const color = cls => getComputedStyle(document.documentElement).getPropertyValue
 let ui = null;           // view state of the current analysis
 let started = null;      // "started" from state.json (new analysis = new value)
 let finished = false;
+let emptyPolls = 0;      // polls in a row with an emptied folder
 
 function resetUi() {
   ui = {lastSeq: 0, done: new Set(), active: null, yolo: 0, photos: {}, order: [],
@@ -371,13 +373,23 @@ async function poll() {
   let delay = finished ? 5000 : 1000;
   try {
     const response = await fetch(`${STATE_URL}?t=${Date.now()}`, {cache: "no-store"});
-    if (response.status === 404) {
-      if (!ui) resetUi();
-      $("status").textContent = "Waiting for the analysis to start… Submit your photos to begin.";
+    // S3 reports a missing file as 403 when listing the bucket is not allowed.
+    if (response.status === 404 || response.status === 403) {
+      emptyPolls = 0;
+      showWaiting();
     } else if (response.ok) {
-      const state = await response.json();
-      if (REPLAY && state.finished) return replay(state);
-      handle(state);
+      const text = await response.text();
+      if (text.trim()) {
+        emptyPolls = 0;
+        const state = JSON.parse(text);
+        if (REPLAY && state.finished) return replay(state);
+        handle(state);
+      } else if (await isExpired()) {
+        showExpired();
+        delay = 5000;
+      } else {
+        showWaiting();
+      }
     } else {
       $("status").textContent = `Cannot load progress (HTTP ${response.status}). Retrying…`;
     }
@@ -386,6 +398,31 @@ async function poll() {
   }
   checkStall();
   setTimeout(poll, delay);
+}
+
+function showWaiting() {
+  if (!ui) resetUi();
+  $("status").textContent = "Waiting for the analysis to start… Submit your photos to begin.";
+}
+
+// An empty state.json: either old data emptied by the cleaner (then index.json is
+// empty too) or a folder just being prepared for a new analysis. The latter lasts
+// a moment, so the report counts as expired only after a few polls in a row.
+async function isExpired() {
+  const response = await fetch(`${BASE}/${RUN}/index.json?t=${Date.now()}`, {cache: "no-store"});
+  const empty = response.ok && !(await response.text()).trim();
+  emptyPolls = empty ? emptyPolls + 1 : 0;
+  return emptyPolls >= EXPIRED_POLLS;
+}
+
+// Polling continues: a new analysis in the same folder shows up as usual.
+function showExpired() {
+  if (!ui) resetUi();
+  document.body.classList.remove("running");
+  stopFacts();
+  $("status").textContent = "This report is no longer available. Submit your photos again to get a new one.";
+  const empty = $("photos").querySelector(".empty");
+  if (empty) empty.textContent = "The photos of this report have been removed.";
 }
 
 // No new event for STALL_MS while the analysis is not finished -> it most likely
