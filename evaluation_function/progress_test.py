@@ -368,6 +368,28 @@ class TestProgress(unittest.TestCase):
         self.assertEqual(init.call_args.kwargs,
                          {"report_hash": "0123456789abcdef0123"})
 
+    def test_report_url_only_after_final_save(self):
+        live = SimpleNamespace(hash="h", report_url=lambda: "link",
+                               upload=lambda *args: None)
+
+        class Live(progress.LiveStore):
+            def prepare(self):
+                self.live = live
+                return live.hash
+
+        self.assertEqual(self._run_all(Live(self.images)).report_url(),
+                         "link")
+
+        def fail(name, *args):
+            if name == "state.json":
+                raise OSError("no connection")
+
+        live.upload = fail
+        self.assertIsNone(self._run_all(Live(self.images)).report_url())
+        # A folder on the disk has no page to link to.
+        self.assertIsNone(self._run_all(
+            progress.LocalStore(self.folder / "store")).report_url())
+
     def test_thumbnail_names_are_cleaned(self):
         """Nazwy miniatur tylko z A-Z a-z 0-9 . _ - (jak LiveReport), bez
         kolizji."""

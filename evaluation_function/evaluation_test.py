@@ -199,6 +199,18 @@ class TestFeedback(unittest.TestCase):
                                {"images": False})
         self.assertTrue(ok)
 
+    def test_report_link(self):
+        run = {**_run("PASSED"), "report_url": "https://x/report.html?hash=1"}
+        _, items = feedback.build(run, [], Attacher({}), {"images": False})
+        self.assertEqual([t for t, _ in items], ["verdict", "report",
+                                                 "photos", "parts"])
+        self.assertIn("](https://x/report.html?hash=1)",
+                      dict(items)["report"])
+        self.assertIn("3D model", dict(items)["report"])
+        _, items = feedback.build({**run, "mode": "notag"}, [], Attacher({}),
+                                  {"images": False})
+        self.assertNotIn("3D", dict(items)["report"])
+
     def test_no_tag_message(self):
         _, items = feedback.build(_run("CANNOT ASSESS", mode="notag"), [],
                                   Attacher({}), {"images": False})

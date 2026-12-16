@@ -132,6 +132,7 @@ class LiveReport:
     """
 
     _instance = None
+    _published = set()          # addresses of pages known to be up to date
 
     def __init__(self, images, *, local=None, local_dir=None, port=None,
                  root=None, reset=True, report_hash=None, keep_days=None):
@@ -142,7 +143,7 @@ class LiveReport:
         self._lock = threading.RLock()
         self._store = _open_store(local, local_dir, port, root)
         self.local = isinstance(self._store, _LocalStore)
-        self.report_updated = self._sync_report()
+        self.report_updated = _sync_report(self._store)
 
         remote = self._read_index()
         self.existed = remote is not None or bool(
@@ -215,16 +216,27 @@ class LiveReport:
     # ---------------------------------------------------------- linki
 
     @classmethod
-    def link(cls, images_or_hash, *, local=None, local_dir=None, port=None,
-             root=None):
+    def link(cls, images_or_hash, *, publish=False, local=None,
+             local_dir=None, port=None, root=None):
         """Link do raportu bez tworzenia folderu (np. w preview, zanim
         ruszy analiza). Przyjmuje zdjęcia albo gotowy hash. Adresów URL
-        nie pobiera, więc jest natychmiastowy."""
+        nie pobiera, więc jest natychmiastowy.
+
+        publish=True: first make sure the page itself is in the storage
+        (uploaded when missing or outdated; in the cloud checked once per
+        process), so the link opens even before the first analysis. Raises
+        an exception when the storage does not work.
+        """
         value = images_or_hash
         if not _is_hash(value):
             value = cls.photo_hash(value)
         store = _open_store(local, local_dir, port, root)
-        return f"{store.url(REPORT)}?hash={value}"
+        page = store.url(REPORT)
+        if publish and page not in cls._published:
+            _sync_report(store)
+            if isinstance(store, _S3Store):     # a local folder may change
+                cls._published.add(page)
+        return f"{page}?hash={value}"
 
     def report_url(self):
         """Link do report.html z hashem tego zestawu zdjęć."""
@@ -436,31 +448,6 @@ class LiveReport:
         self._store.put(f"{self.hash}/{INDEX}",
                         json.dumps(index, indent=1).encode("utf-8"),
                         "application/json; charset=utf-8")
-
-    def _sync_report(self):
-        """Wrzuca stronę (report.html + models/*.stl) do <root>/, gdy jej
-        brak albo jest inna. Porównanie po skrótach z <root>/static.json —
-        bez pobierania samych plików przy każdym zgłoszeniu."""
-        if not REPORT_FILE.is_file():
-            raise LiveReportError(f"missing {REPORT_FILE}")
-        files = {p.relative_to(REPORT_DIR).as_posix(): p
-                 for pattern in STATIC_PATTERNS
-                 for p in sorted(REPORT_DIR.glob(pattern)) if p.is_file()}
-        local = {name: hashlib.sha256(path.read_bytes()).hexdigest()
-                 for name, path in files.items()}
-        try:
-            remote = json.loads(self._store.get(STATIC_MANIFEST) or b"{}")
-        except ValueError:
-            remote = {}
-        changed = [name for name in local if remote.get(name) != local[name]]
-        for name in changed:
-            ctype = ("text/html; charset=utf-8" if name.endswith(".html")
-                     else _guess_type(name))
-            self._store.put(name, files[name].read_bytes(), ctype)
-        if changed or remote != local:
-            self._store.put(STATIC_MANIFEST, json.dumps(local).encode(),
-                            "application/json")
-        return bool(changed)
 
 
 # ========================================================= sprzątacz
@@ -929,6 +916,32 @@ def _open_store(local, local_dir, port, root):
                                                     DEFAULT_PORT))
     return _S3Store(root if root is not None else os.environ.get(
         "EDUVISION_LIVE_ROOT", DEFAULT_ROOT))
+
+
+def _sync_report(store):
+    """Wrzuca stronę (report.html + models/*.stl) do <root>/, gdy jej
+    brak albo jest inna. Porównanie po skrótach z <root>/static.json —
+    bez pobierania samych plików przy każdym zgłoszeniu."""
+    if not REPORT_FILE.is_file():
+        raise LiveReportError(f"missing {REPORT_FILE}")
+    files = {p.relative_to(REPORT_DIR).as_posix(): p
+             for pattern in STATIC_PATTERNS
+             for p in sorted(REPORT_DIR.glob(pattern)) if p.is_file()}
+    local = {name: hashlib.sha256(path.read_bytes()).hexdigest()
+             for name, path in files.items()}
+    try:
+        remote = json.loads(store.get(STATIC_MANIFEST) or b"{}")
+    except ValueError:
+        remote = {}
+    changed = [name for name in local if remote.get(name) != local[name]]
+    for name in changed:
+        ctype = ("text/html; charset=utf-8" if name.endswith(".html")
+                 else _guess_type(name))
+        store.put(name, files[name].read_bytes(), ctype)
+    if changed or remote != local:
+        store.put(STATIC_MANIFEST, json.dumps(local).encode(),
+                  "application/json")
+    return bool(changed)
 
 
 def _as_list(images):

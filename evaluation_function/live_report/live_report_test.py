@@ -408,6 +408,7 @@ class TestS3Mode(unittest.TestCase):
         FakeS3.allow_delete = FakeS3.allow_list = True
         FakeS3.conditional = True
         FakeS3.days_open.set()
+        LiveReport._published.clear()
         port = self.server.server_address[1]
         self.env = mock.patch.dict(os.environ, {
             "S3_BUCKET_URI": f"http://127.0.0.1:{port}/bucket",
@@ -448,6 +449,24 @@ class TestS3Mode(unittest.TestCase):
         self.assertFalse(LiveReport.init(self.photos).report_updated)
         keys = [key for _, key, _ in FakeS3.requests_seen[before:]]
         self.assertNotIn("eduvision/gearbox-live/report.html", keys)
+
+    def test_link_publishes_the_page_once(self):
+        """Preview before the first analysis: the page is put into an empty
+        bucket, no folder is created, and the next link needs no requests."""
+        root = "eduvision/gearbox-live/"
+        photos = ["https://example.com/a.jpg"]
+        self.assertTrue(LiveReport.link(photos).startswith(
+            f"{os.environ['S3_BUCKET_URI']}/{root}report.html?hash="))
+        self.assertEqual(FakeS3.requests_seen, [])
+        link = LiveReport.link(photos, publish=True)
+        self.assertEqual(link, LiveReport.link(photos))
+        self.assertIn(root + "report.html", FakeS3.objects)
+        self.assertIn(root + "models/engine.stl", FakeS3.objects)
+        self.assertFalse([key for key in FakeS3.objects
+                          if link.split("=")[1] in key])
+        before = len(FakeS3.requests_seen)
+        LiveReport.link(photos, publish=True)
+        self.assertEqual(len(FakeS3.requests_seen), before)
 
     def test_reset_deletes_everything(self):
         live = LiveReport.init(self.photos)

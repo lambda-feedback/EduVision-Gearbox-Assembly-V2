@@ -101,7 +101,7 @@ print(live.report_url())   # http://127.0.0.1:8765/report.html?hash=8528da50a3a1
 | `LiveReport.get()` | bieżąca instancja |
 | `LiveReport.photo_hash(zdjęcia)` | *statyczna*; hash zestawu (20 znaków hex); adresów URL nie pobiera |
 | `LiveReport.image_hash(zdjęcie)` | *statyczna*; klucz jednego zdjęcia (64 znaki hex), do diagnostyki |
-| `LiveReport.link(zdjęcia albo hash)` | link do raportu **bez** tworzenia i czyszczenia folderu, np. w preview |
+| `LiveReport.link(zdjęcia albo hash, publish=False)` | link do raportu **bez** tworzenia i czyszczenia folderu, np. w preview; `publish=True` makes sure `report.html` is in the storage first, so the link works before the first analysis |
 | `live.report_url()` | link do raportu z `?hash=` tego zestawu |
 | `live.upload(nazwa, dane, content_type=None)` | zapis pliku; zwraca jego adres; ta sama nazwa nadpisuje plik |
 | `live.status(komunikat, progress=None, done=False, **pola)` | zapis `status.json`, który strona pokazuje na górze z paskiem postępu |
@@ -264,7 +264,7 @@ Biblioteka sama sprawdza, co wolno roli Lambdy:
 
 Co zostało sprawdzone:
 - **Emulator AWS (moto)**, który weryfikuje podpisy i polityki IAM. Sprawdzone dwa warianty uprawnień: pełne oraz tylko zapis i odczyt. Oba działają. W drugim wariancie sprawdzono też sprzątacza, w kontenerze funkcji podczas prawdziwej analizy.
-- **Prawdziwy bucket Lambda Feedback** nie został jeszcze sprawdzony. Pierwsze wdrożenie na staging pokaże, które uprawnienia ma rola. Wynik można zobaczyć w `live._store.can_delete` i `live._store.can_list`.
+- **The real Lambda Feedback bucket (staging):** writing, reading and the cleaner's journal work (checked 2026-12-16 on real submissions). Whether the role may delete and list files has not been checked; see `live._store.can_delete` and `live._store.can_list`.
 
 ## Zmienne środowiskowe
 
@@ -288,18 +288,26 @@ python live_report.py serve --dir C:/eduvision-live     # mini serwer na pierwsz
 python live_report.py stop                              # zatrzymanie mini serwera
 ```
 
-## Przykład w funkcji oceniającej
+## How the evaluation function uses it
 
-Ocena jest już podłączona: `evaluation.py` liczy `inputs.report_hash(response)`, a [`progress.py`](../progress.py) tworzy z niego LiveReport i zapisuje etapy analizy. Zostało pokazanie linku w preview:
+Everything is connected:
 
-```python
-# preview.py: tylko link, bez pobierania zdjęć i bez czyszczenia folderu
-from .inputs import report_hash
-from .live_report.live_report import LiveReport
+| step | where | what the student gets |
+|---|---|---|
+| photos uploaded | `preview.py` → `progress.report_link(response)` | a link to the live report, with a note that the results appear there after submitting |
+| analysis running | `evaluation.py` → `progress.py` | the report page shows each step as it finishes |
+| analysis finished | `feedback.py`, `report` item | the same link in the final feedback |
 
-photos = report_hash(response)          # None, gdy nie ma jeszcze zdjęć
-link = LiveReport.link(photos) if photos else None
-```
+The preview and the evaluation both use `inputs.report_hash(response)`, so both links lead to the same folder.
+
+The **preview** shows the link only when it will work. There is no link when:
+- there are no photos, or one of them cannot be read,
+- live reports are turned off (`EDUVISION_LIVE=0`, or no `S3_BUCKET_URI`),
+- the storage fails or does not answer within `LINK_TIMEOUT_S` (15 s).
+
+The reason is written to the log (`[eduvision] progress: no report link: ...`), and the student still sees the number of photos.
+
+The **final feedback** shows the link only when the last state of the report was saved.
 
 ## Ograniczenia i uwagi
 

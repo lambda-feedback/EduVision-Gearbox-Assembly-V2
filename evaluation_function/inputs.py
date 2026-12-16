@@ -110,7 +110,7 @@ def report_hash(response):
     Identyfikator raportu na żywo (LiveReport) tego zgłoszenia — ten sam
     w preview i w ocenie, bo liczony z tego samego: z adresów zdjęć (bez
     pobierania), a dla zdjęć przesłanych w treści — z ich pikseli.
-    Link dla studenta: LiveReport.link(report_hash(response)).
+    Link dla studenta: progress.report_link(response).
     None, gdy nie ma zdjęć albo któregoś nie da się odczytać.
     """
     from .live_report.live_report import LiveReport

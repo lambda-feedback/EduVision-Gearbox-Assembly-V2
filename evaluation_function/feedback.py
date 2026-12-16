@@ -3,6 +3,7 @@ Feedback dla studenta (Markdown) z wyników analizy GearBox.
 
 Elementy (tag, markdown) w kolejności wyświetlania:
     verdict  wynik każdego etapu: ocena, powody, liczby części, relacje
+    report   link to the live report (only when it was saved)
     photos   zdjęcia: odrzucone (dlaczego), ostrzeżenia jakości, pokrycie
              kątów, problemy z pobraniem
     parts    znalezione części i napęd (co się obraca)
@@ -144,6 +145,16 @@ def stage_markdown(stage):
     if stage.get("uncertain"):
         lines += ["", f"*Uncertain: {_e(', '.join(stage['uncertain']))}*"]
     return _block(*lines)
+
+
+# ----------------------------------------------------------------- report
+
+def report_markdown(run):
+    what = ("explore the 3D model and see" if run["mode"] == "3d"
+            else "see")                     # no marker found: no 3D model
+    return _block("### Interactive report", "",
+                  f"[Open the interactive report]({run['report_url']}) to "
+                  f"{what} every step of the analysis.")
 
 
 # ---------------------------------------------------------------- zdjęcia
@@ -315,6 +326,8 @@ def build(run, download_problems, attacher, params):
         items.append(("verdict", _block(
             "### ⚠️ CANNOT ASSESS", "", "The analysis did not finish.")))
 
+    if run.get("report_url"):
+        items.append(("report", report_markdown(run)))
     items.append(("photos", photos_markdown(run, download_problems)))
     if check:
         items.append(("parts", parts_markdown(run)))

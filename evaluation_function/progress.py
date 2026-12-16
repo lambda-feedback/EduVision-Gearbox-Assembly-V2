@@ -14,8 +14,8 @@ przerywa analizy (tylko wpis w logu). Kolejne zapisy state.json są łączone
 Magazyn: obiekt z metodą put(ścieżka, bajty, typ). LocalStore — folder
 (testy lokalne, EDUVISION_PROGRESS_DIR); LiveStore — LiveReport
 (live_report/: bucket S3 feedbacku albo jego tryb lokalny), identyfikator
-= inputs.report_hash(response), z adresów zdjęć (ten sam link policzy
-preview: LiveReport.link(inputs.report_hash(response))).
+= inputs.report_hash(response), z adresów zdjęć (preview pokazuje ten sam
+link: report_link(response)).
 
 Format state.json (wersja 1):
     {"version": 1, "run": <identyfikator>, "started": <czas unix>,
@@ -51,6 +51,7 @@ THUMB_SIDE = 1280          # dłuższy bok miniatury zdjęcia (px)
 THUMB_QUALITY = 80         # jakość JPEG miniatury
 POLYGON_EPSILON_PX = 1.0   # uproszczenie obrysu maski (px miniatury)
 CLOSE_TIMEOUT_S = 10.0     # najdłużej tyle analiza czeka na ostatni zapis
+LINK_TIMEOUT_S = 15.0      # preview: longest wait for the link (cold start)
 
 # Teksty dla ucznia (UI po angielsku).
 MESSAGES = {
@@ -132,15 +133,56 @@ class _NullStore:
         pass
 
 
+def _progress_dir():
+    return os.environ.get("EDUVISION_PROGRESS_DIR", "").strip()
+
+
+def live_enabled():
+    """True when the analysis saves its progress through LiveReport."""
+    return (not _progress_dir()
+            and os.environ.get("EDUVISION_LIVE", "1") != "0"
+            and bool(os.environ.get("S3_BUCKET_URI", "").strip()
+                     or os.environ.get("EDUVISION_LIVE_LOCAL") == "1"))
+
+
 def default_store(images=(), run=None):
-    folder = os.environ.get("EDUVISION_PROGRESS_DIR", "").strip()
-    if folder:
-        return LocalStore(folder)
-    if os.environ.get("EDUVISION_LIVE", "1") != "0" and images and (
-            os.environ.get("S3_BUCKET_URI", "").strip()
-            or os.environ.get("EDUVISION_LIVE_LOCAL") == "1"):
+    if _progress_dir():
+        return LocalStore(_progress_dir())
+    if images and live_enabled():
         return LiveStore(images, run)
     return None
+
+
+def report_link(response):
+    """
+    Link to the live report of this submission, for the preview: the same
+    folder the analysis will write to after the student submits.
+
+    None when the link would not work: no readable photos, live reports
+    turned off, storage not available. The storage is checked in a daemon
+    thread, so slow storage delays the preview by at most LINK_TIMEOUT_S;
+    the check then goes on and the next preview can use its result.
+    """
+    if not live_enabled():
+        return None
+    result = []
+
+    def work():
+        try:
+            from .inputs import report_hash
+            from .live_report.live_report import LiveReport
+            photos = report_hash(response)
+            if photos:
+                result.append(LiveReport.link(photos, publish=True))
+        except Exception as exc:
+            _log(f"no report link: {exc!r}")
+
+    thread = threading.Thread(target=work, daemon=True, name="report-link")
+    thread.start()
+    thread.join(LINK_TIMEOUT_S)
+    if thread.is_alive():
+        _log("no report link: the storage did not answer in time")
+    return result[0] if result else None
 
 
 # --------------------------------------------------------------- reporter
@@ -157,6 +199,7 @@ class Reporter:
         self.started = time.time()
         self.events = []
         self.finished = False
+        self.saved = False          # the final state.json is in the storage
         self.thumbs = {}            # nazwa zdjęcia -> {file, scale}
         self.yolo_total = 0
         self.yolo_done = 0
@@ -228,6 +271,12 @@ class Reporter:
         if self.thread.is_alive():
             _log("the last update was not saved in time")
 
+    def report_url(self):
+        """After close(): link to the report, or None when there is no page
+        (other storage) or the final state was not saved."""
+        live = getattr(self.store, "live", None)
+        return live.report_url() if live is not None and self.saved else None
+
     # ----------------------------------------------------------- wątek
 
     def _enqueue(self, function, *args, **kwargs):
@@ -266,6 +315,7 @@ class Reporter:
                           separators=(",", ":")).encode("utf-8")
         try:
             self.store.put(f"{self.run}/state.json", data, "application/json")
+            self.saved = self.finished
         except Exception as exc:
             self._error(f"cannot save state.json: {exc!r}")
 

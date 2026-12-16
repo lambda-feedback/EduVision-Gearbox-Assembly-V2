@@ -530,7 +530,7 @@ def run(images, stage_paths, finish=None, outputs=None, progress_store=None,
     Wynik: słownik z raportami etapów (None, gdy etap nie powstał):
         mode, steps [(klucz, ok, czas)], failed_step, log, executor,
         apriltag, image_info, camera, detections, part_poses, fused, check,
-        output_dir.
+        report_url (link to the live report), output_dir.
     finish(wynik) — wywoływane przed zwolnieniem katalogu roboczego (pliki
     w output_dir są jeszcze aktualne); run() zwraca wtedy jego wartość.
     outputs: {tryb ("3d"/"notag"): rodzaje obrazów feedbacku, np.
@@ -602,6 +602,7 @@ def run(images, stage_paths, finish=None, outputs=None, progress_store=None,
             "part_poses": _load_json(config.PART_POSES_PATH),
             "fused": _load_json(config.FUSED_PARTS_PATH),
             "check": _load_json(config.ASSEMBLY_CHECK_PATH),
+            "report_url": reporter.report_url() if reporter else None,
             "output_dir": OUTPUT_DIR,
         }
         return finish(result) if finish else result
